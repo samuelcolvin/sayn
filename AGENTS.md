@@ -15,7 +15,7 @@ Kokoro-82M TTS. It started from nextcall's `src/kokoro.rs`.
 
 ## Checks
 
-**Always run `make lint` and `make test`.** Clippy runs with `pedantic` and `absolute_paths`.
+**Always run `make lint` and `make test`.** The prek pre-commit hook (`make install-dev`, config in `.pre-commit-config.yaml`) runs rustfmt and clippy too. Clippy runs with `pedantic` and `absolute_paths`.
 
 ## Docstrings and comments
 

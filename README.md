@@ -99,7 +99,8 @@ used instead.
 ## Development
 
 ```bash
-make lint   # cargo fmt + clippy (pedantic)
+make install-dev  # prek git hooks: rustfmt + clippy on every commit
+make lint         # cargo fmt + clippy (pedantic)
 make test
 ```
 
