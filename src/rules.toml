@@ -58,12 +58,21 @@ tests = [["Version 2.11.3 is out.", "Version 2 point 11 point 3 is out."]]
 
 # numeric ranges "10-20", "$5–10" -> "to"; not ISO dates, times or phone-like runs
 [[rules]]
-pattern = '(?<![\d.:/-])([$£€]?\d+(?:\.\d+)?)\s?[-–—]\s?(\d+(?:\.\d+)?)(?![\d:/-]|\.\d)'
+pattern = '(?<![\d.:/-])([$£€]?\d+(?:\.\d+)?[kK]?)\s?[-–—]\s?(\d+(?:\.\d+)?[kK]?)(?![\d:/-]|\.\d)'
 replace = '$1 to $2'
 tests = [
     ["Pages 10-20, $5–10, years 2020-2024.", "Pages 10 to 20, $5 to 10, years 2020 to 2024."],
     ["Born 1999-12-31 at 10:00-11:30", "Born 1999-12-31 at 10:00-11:30"],
+    ["150k–250k tokens", "150 k to 250 k tokens"],
 ]
+
+# "150k" -> "150 k": glued to the k, the normaliser reads the digits one by
+# one ("one five zero k"); uppercase "K" would be read as kelvin, without
+# "and"; money ("$150k") is left for the normaliser
+[[rules]]
+pattern = '(?<![$£€\d.,])(\d+(?:\.\d+)?)[kK]\b'
+replace = '$1 k'
+tests = [["150k users, 2.5K stars, $150k", "150 k users, 2.5 k stars, $150k"]]
 
 # "€20/month" -> "€20 per month" (a number, then a word of 2+ letters)
 [[rules]]
@@ -127,3 +136,14 @@ tests = [["JSON over HTTP", "jason over HTTP"]]
 pattern = '\bYAML\b'
 replace = 'yamel'
 tests = [["YAML files", "yamel files"]]
+
+# "id" as an identifier: uppercase "ID" is spelt out ("I.D."), "id" isn't
+# (and the normaliser turns a literal "I.D." back into "ID")
+[[rules]]
+pattern = '\b(?:id|Id)(s?)\b'
+replace = 'ID$1'
+tests = [
+  ["the user id", "the user ID"],
+  ["pass the Id and ids", "pass the ID and IDs"],
+  ["I'd say idle ideas", "I'd say idle ideas"],
+]

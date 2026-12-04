@@ -3,7 +3,7 @@
 //! six million dollars"), sentence splitting, and packing sentences into
 //! chunks that fit Kokoro's context.
 use anyhow::{Context, Result};
-use fancy_regex::Regex;
+use fancy_regex::{Captures, Regex};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
 use std::mem;
@@ -167,7 +167,35 @@ pub fn normalize(text: &str, lang: &str) -> String {
         "cmn" => "zh",
         _ => return text.to_owned(),
     };
-    text_processing_rs::tn_normalize_sentence_lang(text, tn_lang)
+    let normalized = text_processing_rs::tn_normalize_sentence_lang(text, tn_lang);
+    spell_digits(&normalized, tn_lang)
+}
+
+/// Numbers left after normalisation (glued to letters or punctuation, e.g.
+/// "H100", "Qwen3.5", "2,000-token") make the phonemizer error, so each is
+/// normalised on its own and spliced back in, spaced from adjacent letters.
+fn spell_digits(text: &str, tn_lang: &str) -> String {
+    static NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*").expect("valid regex"));
+    NUMBER
+        .replace_all(text, |caps: &Captures| {
+            let m = caps.get(0).expect("whole match");
+            let words = text_processing_rs::tn_normalize_sentence_lang(m.as_str(), tn_lang);
+            let before = text[..m.start()]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic);
+            let after = text[m.end()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphabetic);
+            format!(
+                "{}{words}{}",
+                if before { " " } else { "" },
+                if after { " " } else { "" }
+            )
+        })
+        .into_owned()
 }
 
 /// Splits a paragraph into sentences after `.`, `!`, `?` or `;` (plus any
@@ -410,6 +438,12 @@ mod tests {
             ("e.g. 3km", "for example three kilometers"),
             ("Pages 10-20", "Pages ten to twenty"),
             ("It is 3x faster", "It is three times faster"),
+            // digits the normaliser leaves are spelt out by `spell_digits`
+            ("a 2,000-token prompt", "a two thousand-token prompt"),
+            (
+                "Qwen3.5 on an H100:8",
+                "Qwen three point five on an H one hundred:eight",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize(&rules.apply(input), "en-gb"), expected, "{input}");

@@ -1,6 +1,6 @@
 [package]
 name = "sayn"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "sayn (pronounced \"sane\"): read text files aloud with local Kokoro TTS, a nicer `say`"
 license = "MIT"
