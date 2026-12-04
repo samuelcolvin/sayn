@@ -5,6 +5,7 @@
 mod audio;
 mod config;
 mod kokoro;
+mod progress;
 mod text;
 
 use anyhow::{Context, Result, anyhow};
@@ -12,7 +13,8 @@ use clap::Parser;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::process;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use config::{Overrides, Settings};
@@ -55,6 +57,9 @@ struct Cli {
     /// Print each sentence's phonemes and exit; useful when writing respellings
     #[arg(long)]
     print_phonemes: bool,
+    /// Don't show the progress bar and current line
+    #[arg(long)]
+    no_progress: bool,
 }
 
 fn main() -> Result<()> {
@@ -96,19 +101,43 @@ fn main() -> Result<()> {
     }
 
     let files = kokoro::ensure_files(&settings)?;
+    let track = Arc::new(progress::Track::default());
+    // the displayed text is the paragraphs joined by spaces/breaks, give or take
+    let total_chars = paragraphs.iter().map(|p| p.chars().count() + 5).sum();
+    let mode = if cli.output.is_some() {
+        progress::Mode::Synthesis
+    } else {
+        progress::Mode::Playback
+    };
+    let display = progress::Display::new(
+        Arc::clone(&track),
+        total_chars,
+        mode,
+        settings.progress && !cli.no_progress,
+    );
+    // Ctrl-C would otherwise leave a half-drawn bar behind
+    let bar = display.bar();
+    ctrlc::set_handler(move || {
+        bar.finish_and_clear();
+        process::exit(130);
+    })?;
+
     // bounded: synthesis runs at most two chunks ahead of playback
     let (tx, rx) = mpsc::sync_channel(2);
     let (lang, speed) = (settings.lang.clone(), settings.speed);
+    let worker_track = Arc::clone(&track);
     let worker = thread::spawn(move || {
-        let result = synthesize_all(&files, &paragraphs, &lang, speed, &tx);
+        let result = synthesize_all(&files, &paragraphs, &lang, speed, &worker_track, &tx);
         if let Err(err) = result {
             let _ = tx.send(Err(err));
         }
     });
-    match &cli.output {
-        Some(path) => audio::write_wav(path, &rx)?,
-        None => audio::play(&rx)?,
-    }
+    let result = match &cli.output {
+        Some(path) => audio::write_wav(path, &rx, || display.update()),
+        None => audio::play(&rx, &track.played_counter(), || display.update()),
+    };
+    display.finish();
+    result?;
     worker
         .join()
         .map_err(|_| anyhow!("synthesis thread panicked"))?;
@@ -116,12 +145,14 @@ fn main() -> Result<()> {
 }
 
 /// Loads the model and sends each chunk's samples to `tx` in order, with a
-/// pause appended after paragraphs. Stops quietly if the receiver hangs up.
+/// pause appended after paragraphs, recording each in `track` for the
+/// progress display. Stops quietly if the receiver hangs up.
 fn synthesize_all(
     files: &kokoro::ModelFiles,
     paragraphs: &[String],
     lang: &str,
     speed: f32,
+    track: &progress::Track,
     tx: &mpsc::SyncSender<Result<Vec<f32>>>,
 ) -> Result<()> {
     let mut model = kokoro::Kokoro::load(files)?;
@@ -134,6 +165,7 @@ fn synthesize_all(
             if chunk.pause_after {
                 samples.extend(audio::silence(PARAGRAPH_PAUSE_MS));
             }
+            track.add_chunk(&chunk.text, chunk.pause_after, samples.len());
             tx.send(Ok(samples))
                 .map_err(|_| anyhow!("playback stopped"))
         },

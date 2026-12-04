@@ -10,7 +10,8 @@ Kokoro-82M TTS. It started from nextcall's `src/kokoro.rs`.
 - `src/kokoro.rs`: downloads (pinned HF revision, cached per repo/revision), phonemizing via `any-tts`, `Kokoro` holds one ONNX `Session` for many chunks
 - `src/text.rs`: Markdown → paragraphs, `Rules` (user `[pronounce]`, user `[[rules]]`, then built-ins), `text-processing-rs` normalisation, sentence splitting, `Packer` (chunks ≤ 510 tokens; first chunk is one sentence for fast start)
 - `src/rules.toml`: built-in English rules; every rule needs `tests`, checked by `cargo test`
-- `src/audio.rs`: rodio playback and WAV writing
+- `src/audio.rs`: rodio playback (each chunk wrapped in `Counted`, which counts samples played) and WAV writing
+- `src/progress.rs`: `Track` (chunk text + sample counts, appended by the worker) and `Display` (indicatif bar + current wrapped line, dim → normal as spoken, following playback, not synthesis; hidden unless stderr is a TTY)
 
 ## Checks
 

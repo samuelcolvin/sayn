@@ -33,6 +33,8 @@ pub struct FileConfig {
     pub cache_dir: Option<PathBuf>,
     pub builtin_rules: Option<bool>,
     pub normalize: Option<bool>,
+    /// Show the progress bar and current line (when stderr is a terminal).
+    pub progress: Option<bool>,
     /// Whole-word, case-insensitive respellings, e.g. `Logfire = "log fire"`.
     #[serde(default)]
     pub pronounce: BTreeMap<String, String>,
@@ -95,6 +97,7 @@ pub struct Settings {
     pub cache_dir: PathBuf,
     pub builtin_rules: bool,
     pub normalize: bool,
+    pub progress: bool,
     pub pronounce: BTreeMap<String, String>,
     pub rules: Vec<Rule>,
 }
@@ -149,6 +152,7 @@ impl Settings {
             cache_dir,
             builtin_rules: file.builtin_rules.unwrap_or(true),
             normalize: file.normalize.unwrap_or(true),
+            progress: file.progress.unwrap_or(true),
             pronounce: file.pronounce,
             rules: file.rules,
         })

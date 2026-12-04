@@ -34,6 +34,7 @@ sayn -t "Hello there"               # literal text
 sayn -o out.wav notes.md            # write a WAV instead of playing
 sayn --print-text notes.md          # show what will be spoken, after rules
 sayn --list-voices
+sayn --no-progress notes.md         # no progress bar / current line
 ```
 
 ## Text normalisation
@@ -67,6 +68,7 @@ model = "model_quantized"   # ONNX variant: model (fp32, 325 MB), model_q8f16 (8
 # lang = "en-gb"            # default comes from the voice's first letter
 # builtin_rules = false     # drop the built-in rules
 # normalize = false         # skip text-processing-rs
+# progress = false          # no progress bar / current line
 # cache_dir = "~/Library/Caches/sayn"
 # repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
 # revision = "1939ad2a8e416c0acfeecc08a694d14ef25f2231"
