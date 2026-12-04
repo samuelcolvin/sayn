@@ -11,7 +11,7 @@ Kokoro-82M TTS. It started from nextcall's `src/kokoro.rs`.
 - `src/text.rs`: Markdown → paragraphs, `Rules` (user `[pronounce]`, user `[[rules]]`, then built-ins), `text-processing-rs` normalisation, sentence splitting, `Packer` (chunks ≤ 510 tokens; first chunk is one sentence for fast start)
 - `src/rules.toml`: built-in English rules; every rule needs `tests`, checked by `cargo test`
 - `src/audio.rs`: rodio playback (each chunk wrapped in `Counted`, which counts samples played) and WAV writing
-- `src/progress.rs`: `Track` (chunk text + sample counts, appended by the worker) and `Display` (indicatif bar + current wrapped line, dim → normal as spoken, following playback, not synthesis; hidden unless stderr is a TTY)
+- `src/progress.rs`: `Track` (per chunk: sample count and the span of raw source it was spoken from, appended by the worker) and `Display` (indicatif bar + a preview of `preview_lines` wrapped lines of the *raw* source, current line in the middle, dim → normal as spoken; follows playback, not synthesis; hidden unless stderr is a TTY). Paragraphs carry source byte ranges (`text::Paragraph`) for this
 
 ## Checks
 

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use std::fs;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, mpsc};
@@ -77,11 +78,14 @@ fn main() -> Result<()> {
         eprintln!("warning: {warning}");
     }
 
-    let paragraphs: Vec<String> = read_inputs(cli.text, &cli.files, cli.markdown, cli.plain)?
-        .iter()
-        .map(|p| prepare(p, &rules, &settings))
-        .filter(|p| !p.is_empty())
+    let (source, raw_paragraphs) = read_inputs(cli.text, &cli.files, cli.markdown, cli.plain)?;
+    // (spoken text, source range) per paragraph with anything left to say
+    let prepared: Vec<(String, Range<usize>)> = raw_paragraphs
+        .into_iter()
+        .map(|p| (prepare(&p.text, &rules, &settings), p.source))
+        .filter(|(text, _)| !text.is_empty())
         .collect();
+    let paragraphs: Vec<String> = prepared.iter().map(|(text, _)| text.clone()).collect();
     if cli.print_text {
         println!("{}", paragraphs.join("\n\n"));
         return Ok(());
@@ -101,9 +105,11 @@ fn main() -> Result<()> {
     }
 
     let files = kokoro::ensure_files(&settings)?;
-    let track = Arc::new(progress::Track::default());
-    // the displayed text is the paragraphs joined by spaces/breaks, give or take
-    let total_chars = paragraphs.iter().map(|p| p.chars().count() + 5).sum();
+    let track = Arc::new(progress::Track::new(
+        prepared
+            .iter()
+            .map(|(text, range)| (text.as_str(), range.clone())),
+    ));
     let mode = if cli.output.is_some() {
         progress::Mode::Synthesis
     } else {
@@ -111,9 +117,10 @@ fn main() -> Result<()> {
     };
     let display = progress::Display::new(
         Arc::clone(&track),
-        total_chars,
+        source,
         mode,
         settings.progress && !cli.no_progress,
+        settings.preview_lines,
     );
     // Ctrl-C would otherwise leave a half-drawn bar behind
     let bar = display.bar();
@@ -160,12 +167,12 @@ fn synthesize_all(
         paragraphs,
         |s| kokoro::token_ids(s, lang),
         kokoro::MAX_TOKENS,
-        |chunk| {
+        |paragraph, chunk| {
             let mut samples = model.synthesize(&chunk.ids, speed)?;
             if chunk.pause_after {
                 samples.extend(audio::silence(PARAGRAPH_PAUSE_MS));
             }
-            track.add_chunk(&chunk.text, chunk.pause_after, samples.len());
+            track.add_chunk(paragraph, &chunk.text, chunk.pause_after, samples.len());
             tx.send(Ok(samples))
                 .map_err(|_| anyhow!("playback stopped"))
         },
@@ -184,12 +191,14 @@ fn prepare(paragraph: &str, rules: &text::Rules, settings: &Settings) -> String 
 
 /// Reads `--text`, the given files, or stdin, and splits each into paragraphs
 /// (as Markdown for `.md`/`.markdown` files or `--markdown`, unless `--plain`).
+/// Returns the raw inputs joined by blank lines (shown in the preview) and the
+/// paragraphs, whose source ranges index into it.
 fn read_inputs(
     text: Option<String>,
     files: &[PathBuf],
     markdown: bool,
     plain: bool,
-) -> Result<Vec<String>> {
+) -> Result<(String, Vec<text::Paragraph>)> {
     let split = |contents: &str, is_markdown: bool| {
         if is_markdown && !plain {
             text::markdown_paragraphs(contents)
@@ -198,10 +207,12 @@ fn read_inputs(
         }
     };
     if let Some(text) = text {
-        return Ok(split(&text, markdown));
+        let paragraphs = split(&text, markdown);
+        return Ok((text, paragraphs));
     }
     let stdin = [PathBuf::from("-")];
     let files = if files.is_empty() { &stdin[..] } else { files };
+    let mut source = String::new();
     let mut paragraphs = Vec::new();
     for file in files {
         let contents = if file == Path::new("-") {
@@ -217,7 +228,15 @@ fn read_inputs(
             || file
                 .extension()
                 .is_some_and(|ext| ext == "md" || ext == "markdown");
-        paragraphs.extend(split(&contents, is_markdown));
+        if !source.is_empty() {
+            source.push_str("\n\n");
+        }
+        let offset = source.len();
+        paragraphs.extend(split(&contents, is_markdown).into_iter().map(|mut p| {
+            p.source = p.source.start + offset..p.source.end + offset;
+            p
+        }));
+        source.push_str(&contents);
     }
-    Ok(paragraphs)
+    Ok((source, paragraphs))
 }

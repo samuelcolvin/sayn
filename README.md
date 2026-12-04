@@ -6,7 +6,9 @@ a local neural voice: a nicer macOS `say`.
 It runs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) on
 ONNX Runtime, entirely offline after a one-off ~92 MB download, and starts
 speaking about two seconds after launch while the rest of the text is
-synthesised in the background.
+synthesised in the background. While it reads, a progress bar shows elapsed and
+estimated time, above a few lines of the file itself (Markdown, code blocks and
+all) with the line being read in the middle, brightening as it's spoken.
 
 ## Install
 
@@ -40,7 +42,8 @@ sayn -t "Hello there"               # literal text
 sayn -o out.wav notes.md            # write a WAV instead of playing
 sayn --print-text notes.md          # show what will be spoken, after rules
 sayn --list-voices
-sayn --no-progress notes.md         # no progress bar / current line
+sayn --preview-lines 9 notes.md     # show more of the source while reading
+sayn --no-progress notes.md         # no progress bar or preview
 ```
 
 ## Text normalisation
@@ -74,7 +77,8 @@ model = "model_quantized"   # ONNX variant: model (fp32, 325 MB), model_q8f16 (8
 # lang = "en-gb"            # default comes from the voice's first letter
 # builtin_rules = false     # drop the built-in rules
 # normalize = false         # skip text-processing-rs
-# progress = false          # no progress bar / current line
+# progress = false          # no progress bar or preview
+# preview_lines = 5         # source lines shown while reading (0 = bar only)
 # cache_dir = "~/Library/Caches/sayn"
 # repo = "onnx-community/Kokoro-82M-v1.0-ONNX"
 # revision = "1939ad2a8e416c0acfeecc08a694d14ef25f2231"

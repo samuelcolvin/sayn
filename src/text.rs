@@ -7,6 +7,7 @@ use fancy_regex::{Captures, Regex};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::collections::BTreeMap;
 use std::mem;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use crate::config::{FileConfig, Rule, Settings};
@@ -21,32 +22,52 @@ static BUILTIN_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 /// Phoneme token id of a space, inserted between sentences packed into one chunk.
 const SPACE_TOKEN: i64 = 16;
 
+/// A speakable paragraph and the byte range of the source it came from, so
+/// the preview can show (and highlight) the raw text being read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paragraph {
+    pub text: String,
+    pub source: Range<usize>,
+}
+
 /// Splits Markdown into speakable paragraphs: prose, list items, table cells
 /// and link text are kept; code blocks, HTML and images are dropped; inline
 /// code keeps its text. Headings and list items become their own paragraphs,
 /// so each is followed by a pause.
-pub fn markdown_paragraphs(markdown: &str) -> Vec<String> {
+pub fn markdown_paragraphs(markdown: &str) -> Vec<Paragraph> {
     let mut paragraphs = Vec::new();
     let mut current = String::new();
+    // source span of the text in `current`, from its first to last text event
+    let mut span: Option<Range<usize>> = None;
     // nesting depth of elements whose text is skipped (code blocks, images)
     let mut skip = 0usize;
-    let flush = |current: &mut String, paragraphs: &mut Vec<String>| {
-        let text = current.split_whitespace().collect::<Vec<_>>().join(" ");
-        // a table row ends with the last cell's ", " separator
-        let text = text.trim_end_matches([',', ' ']);
-        if !text.is_empty() {
-            paragraphs.push(text.to_owned());
-        }
-        current.clear();
-    };
-    for event in Parser::new_ext(markdown, pulldown_cmark::Options::ENABLE_TABLES) {
+    let flush =
+        |current: &mut String, span: &mut Option<Range<usize>>, paragraphs: &mut Vec<Paragraph>| {
+            let text = current.split_whitespace().collect::<Vec<_>>().join(" ");
+            // a table row ends with the last cell's ", " separator
+            let text = text.trim_end_matches([',', ' ']);
+            if let Some(source) = span.take()
+                && !text.is_empty()
+            {
+                paragraphs.push(Paragraph {
+                    text: text.to_owned(),
+                    source,
+                });
+            }
+            current.clear();
+        };
+    let parser = Parser::new_ext(markdown, pulldown_cmark::Options::ENABLE_TABLES);
+    for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::HtmlBlock) => skip += 1,
             Event::End(TagEnd::CodeBlock | TagEnd::Image | TagEnd::HtmlBlock) => {
                 skip = skip.saturating_sub(1);
             }
             _ if skip > 0 => {}
-            Event::Text(text) | Event::Code(text) => current.push_str(&text),
+            Event::Text(text) | Event::Code(text) => {
+                current.push_str(&text);
+                span = Some(span.map_or(range.clone(), |s| s.start..range.end));
+            }
             Event::SoftBreak | Event::HardBreak => current.push(' '),
             Event::End(TagEnd::TableCell) => current.push_str(", "),
             // a list item's nested paragraph shouldn't split it from its marker text
@@ -57,21 +78,33 @@ pub fn markdown_paragraphs(markdown: &str) -> Vec<String> {
                 | TagEnd::Item
                 | TagEnd::TableHead
                 | TagEnd::TableRow,
-            ) => flush(&mut current, &mut paragraphs),
+            ) => flush(&mut current, &mut span, &mut paragraphs),
             _ => {}
         }
     }
-    flush(&mut current, &mut paragraphs);
+    flush(&mut current, &mut span, &mut paragraphs);
     paragraphs
 }
 
 /// Splits plain text into paragraphs at blank lines; single newlines within
 /// a paragraph are hard wraps, so they're joined with spaces.
-pub fn plain_paragraphs(text: &str) -> Vec<String> {
-    text.split("\n\n")
-        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|p| !p.is_empty())
-        .collect()
+pub fn plain_paragraphs(text: &str) -> Vec<Paragraph> {
+    let mut paragraphs = Vec::new();
+    let mut offset = 0;
+    for piece in text.split("\n\n") {
+        let words = piece.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !words.is_empty() {
+            // the piece minus surrounding whitespace, as a range of `text`
+            let start = offset + (piece.len() - piece.trim_start().len());
+            let end = offset + piece.trim_end().len();
+            paragraphs.push(Paragraph {
+                text: words,
+                source: start..end,
+            });
+        }
+        offset += piece.len() + 2;
+    }
+    paragraphs
 }
 
 /// A compiled rewrite rule; `source` is the pattern, for error messages.
@@ -332,17 +365,19 @@ fn split_long(
     Ok(out)
 }
 
-/// Drives chunking over prepared paragraphs, calling `emit` for each chunk in
-/// order. `tokenize` maps text to phoneme ids (injected so tests don't need
-/// the phonemizer). Sentences with nothing speakable are skipped.
+/// Drives chunking over prepared paragraphs, calling `emit` with each chunk
+/// and the index of its paragraph (chunks never span paragraphs), in order.
+/// `tokenize` maps text to phoneme ids (injected so tests don't need the
+/// phonemizer). Sentences with nothing speakable are skipped.
 pub fn for_each_chunk(
     paragraphs: &[String],
     tokenize: impl Fn(&str) -> Result<Vec<i64>>,
     max: usize,
-    mut emit: impl FnMut(Chunk) -> Result<()>,
+    mut emit: impl FnMut(usize, Chunk) -> Result<()>,
 ) -> Result<()> {
     let mut packer = Packer::new(max);
-    for paragraph in paragraphs {
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let mut emit = |chunk| emit(index, chunk);
         // the most recent chunk of this paragraph, held back so the paragraph's
         // last chunk can be marked with a pause
         let mut held: Option<Chunk> = None;
@@ -394,7 +429,7 @@ mod tests {
     fn chunks(paragraphs: &[&str], max: usize) -> Vec<Chunk> {
         let paragraphs: Vec<String> = paragraphs.iter().map(|p| (*p).to_owned()).collect();
         let mut out = Vec::new();
-        for_each_chunk(&paragraphs, words, max, |c| {
+        for_each_chunk(&paragraphs, words, max, |_, c| {
             out.push(c);
             Ok(())
         })
@@ -498,8 +533,10 @@ mod tests {
     fn markdown() {
         let md = "# Title\n\nSome *bold* text with [a link](https://x.com) and `code`.\n\n\
                   ```rust\nfn main() {}\n```\n\n- one\n- two\n\n![alt](img.png) <b>hi</b>\n\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let paragraphs = markdown_paragraphs(md);
+        let texts: Vec<&str> = paragraphs.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(
-            markdown_paragraphs(md),
+            texts,
             [
                 "Title",
                 "Some bold text with a link and code.",
@@ -510,15 +547,23 @@ mod tests {
                 "1, 2"
             ]
         );
+        // source ranges cover the text, not the markup around it
+        assert_eq!(&md[paragraphs[0].source.clone()], "Title");
+        assert_eq!(
+            &md[paragraphs[1].source.clone()],
+            "Some *bold* text with [a link](https://x.com) and `code`."
+        );
     }
 
     /// Plain text: blank lines split paragraphs, hard wraps are joined.
     #[test]
     fn plain() {
-        assert_eq!(
-            plain_paragraphs("one\ntwo\n\n\nthree  \n"),
-            ["one two", "three"]
-        );
+        let text = "one\ntwo\n\n\nthree  \n";
+        let paragraphs = plain_paragraphs(text);
+        let texts: Vec<&str> = paragraphs.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["one two", "three"]);
+        let sources: Vec<&str> = paragraphs.iter().map(|p| &text[p.source.clone()]).collect();
+        assert_eq!(sources, ["one\ntwo", "three"]);
     }
 
     /// Sentence boundaries, keeping punctuation and closing quotes.

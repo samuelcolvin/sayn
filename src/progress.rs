@@ -1,22 +1,22 @@
 //! Live progress on stderr while reading: a bar with elapsed/estimated time,
-//! and below it the line of text being spoken (word-wrapped to the terminal),
-//! filling from dim to normal as it's read, then moving on to the next line.
+//! and below it a few lines of the *raw* source (Markdown, code blocks and
+//! all), the line being read in the middle, brightening from dim as it's spoken.
 //!
 //! Progress follows *playback*, not synthesis (which runs ahead): the worker
-//! records each chunk's text and sample count in a [`Track`], and playback
-//! counts samples actually played, so the two map onto each other.
-use console::{Term, style};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+//! records each chunk in a [`Track`] with its sample count and the span of
+//! source it was spoken from, and playback counts samples actually played,
+//! so the two map onto each other.
+use console::{Term, measure_text_width, style};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle, TermLike};
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::io::{self, IsTerminal};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::Range;
+use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::kokoro::SAMPLE_RATE;
-
-/// Marks a paragraph end in the track text: always starts a new display line.
-const PARAGRAPH_BREAK: char = '\n';
 
 /// Redraw rate cap. Redraws only happen when something visible changes
 /// (~15/s while speaking), so this just has to be high enough never to drop one.
@@ -33,17 +33,24 @@ const CLOCK_TAU: f64 = 0.3;
 /// The furthest the clock may run ahead of the counter: ~50 ms of audio.
 const CLOCK_LEAD: f64 = 1200.0;
 
-/// The end of one synthesised chunk: cumulative samples and text characters.
+/// Display columns a tab expands to in the preview.
+const TAB_WIDTH: usize = 4;
+
+/// One synthesised chunk: where it ends in samples and spoken characters, and
+/// the span of source (byte offsets, fractional) it was spoken from.
 #[derive(Debug, Clone, Copy)]
 struct Mark {
     samples_end: u64,
     chars_end: usize,
+    source_start: f64,
+    source_end: f64,
 }
 
-/// Text and timing of everything synthesised so far, shared between the
-/// synthesis worker (which appends) and the display (which reads).
-#[derive(Default)]
+/// Timing of everything synthesised so far, shared between the synthesis
+/// worker (which appends) and the display (which reads).
 pub struct Track {
+    /// Per paragraph: spoken length in chars, and its source byte range.
+    paragraphs: Vec<(usize, Range<usize>)>,
     inner: Mutex<TrackInner>,
     /// Samples played so far, incremented by `audio::Counted` on the audio thread.
     played: Arc<AtomicU64>,
@@ -51,25 +58,57 @@ pub struct Track {
 
 #[derive(Default)]
 struct TrackInner {
-    /// The display text: chunk texts joined by spaces or paragraph breaks.
-    text: Vec<char>,
     marks: Vec<Mark>,
+    /// Spoken chars already covered by chunks of the paragraph being synthesised.
+    consumed: usize,
 }
 
 impl Track {
-    /// Records a synthesised chunk; call before its audio is queued, so the
-    /// display never sees samples it can't place.
-    pub fn add_chunk(&self, text: &str, pause_after: bool, samples: usize) {
+    /// A track for paragraphs of `(spoken text, source byte range)`.
+    pub fn new<'a>(paragraphs: impl IntoIterator<Item = (&'a str, Range<usize>)>) -> Self {
+        Self {
+            paragraphs: paragraphs
+                .into_iter()
+                .map(|(text, source)| (text.chars().count(), source))
+                .collect(),
+            inner: Mutex::default(),
+            played: Arc::default(),
+        }
+    }
+
+    /// Spoken characters in all paragraphs, the bar's length.
+    pub fn total_chars(&self) -> usize {
+        self.paragraphs.iter().map(|(chars, _)| chars + 1).sum()
+    }
+
+    /// Records a synthesised chunk of `paragraph`; call before its audio is
+    /// queued, so the display never sees samples it can't place. Its source
+    /// span is its share of the paragraph's, assuming text maps evenly.
+    pub fn add_chunk(&self, paragraph: usize, text: &str, pause_after: bool, samples: usize) {
+        let (para_chars, source) = self.paragraphs[paragraph].clone();
         let mut inner = self.inner.lock().expect("track lock poisoned");
-        inner.text.extend(text.chars());
-        inner
-            .text
-            .push(if pause_after { PARAGRAPH_BREAK } else { ' ' });
-        let samples_end = inner.marks.last().map_or(0, |m| m.samples_end) + samples as u64;
-        let chars_end = inner.text.len();
+        let chars = text.chars().count() + 1;
+        // +1 for the separator, as each chunk counts one too
+        let fraction = |consumed: usize| (consumed as f64 / (para_chars + 1) as f64).min(1.0);
+        let start = fraction(inner.consumed);
+        // the paragraph's last chunk runs to its end, whatever the char count says
+        let end = if pause_after {
+            1.0
+        } else {
+            fraction(inner.consumed + chars)
+        };
+        inner.consumed = if pause_after {
+            0
+        } else {
+            inner.consumed + chars
+        };
+        let span = (source.end - source.start) as f64;
+        let prev = inner.marks.last().copied();
         inner.marks.push(Mark {
-            samples_end,
-            chars_end,
+            samples_end: prev.map_or(0, |m| m.samples_end) + samples as u64,
+            chars_end: prev.map_or(0, |m| m.chars_end) + chars,
+            source_start: source.start as f64 + start * span,
+            source_end: source.start as f64 + end * span,
         });
     }
 
@@ -78,104 +117,221 @@ impl Track {
         Arc::clone(&self.played)
     }
 
-    /// Characters synthesised so far (for the WAV-writing bar).
+    /// Spoken characters synthesised so far (for the WAV-writing bar).
     fn synthesized_chars(&self) -> usize {
-        self.inner.lock().expect("track lock poisoned").text.len()
+        let inner = self.inner.lock().expect("track lock poisoned");
+        inner.marks.last().map_or(0, |m| m.chars_end)
+    }
+
+    /// `(spoken chars, source byte offset)` after `played` samples.
+    fn position(&self, played: u64) -> (f64, f64) {
+        position(
+            &self.inner.lock().expect("track lock poisoned").marks,
+            played,
+        )
     }
 }
 
-/// Interpolates the character position of `played` samples within `marks`,
-/// assuming speech is spread evenly over each chunk's characters.
-fn char_position(marks: &[Mark], played: u64) -> f64 {
-    let mut prev = Mark {
-        samples_end: 0,
-        chars_end: 0,
-    };
-    for &mark in marks {
+/// Interpolates `(spoken chars, source byte offset)` at `played` samples,
+/// assuming speech is spread evenly over each chunk. The source position
+/// jumps between chunks, skipping whatever wasn't spoken (e.g. code blocks).
+fn position(marks: &[Mark], played: u64) -> (f64, f64) {
+    let (mut samples_start, mut chars_start) = (0, 0);
+    for mark in marks {
         if played < mark.samples_end {
-            let fraction =
-                (played - prev.samples_end) as f64 / (mark.samples_end - prev.samples_end) as f64;
-            return prev.chars_end as f64 + fraction * (mark.chars_end - prev.chars_end) as f64;
+            let f = (played - samples_start) as f64 / (mark.samples_end - samples_start) as f64;
+            let chars = chars_start as f64 + f * (mark.chars_end - chars_start) as f64;
+            let source = mark.source_start + f * (mark.source_end - mark.source_start);
+            return (chars, source);
         }
-        prev = mark;
+        (samples_start, chars_start) = (mark.samples_end, mark.chars_end);
     }
-    prev.chars_end as f64
+    marks
+        .last()
+        .map_or((0.0, 0.0), |m| (m.chars_end as f64, m.source_end))
 }
 
-/// Where `text` breaks into display lines of at most `width` columns, built
-/// incrementally as text is appended (re-wrapping only the last, possibly
-/// incomplete, line), so long documents never get re-wrapped per frame.
-#[derive(Default)]
-struct Lines {
-    width: usize,
-    /// Start index of every line; the last one may still grow.
-    starts: Vec<usize>,
+/// Starts/ends a DEC "synchronized output" update (mode 2026): the terminal
+/// holds off painting between the two, so it never shows a half-redrawn frame.
+/// Terminals without support ignore both.
+const BEGIN_SYNC: &str = "\x1b[?2026h";
+const END_SYNC: &str = "\x1b[?2026l";
+
+/// stderr wrapped so each indicatif redraw is one synchronized update.
+/// indicatif erases every line before rewriting them, which flickers when the
+/// terminal paints mid-redraw. Every draw ends with `flush`, so the first
+/// write after a flush opens the update and the flush closes it; the buffered
+/// `Term` sends the whole frame in a single write.
+#[derive(Debug)]
+struct SyncTerm {
+    term: Term,
+    in_frame: AtomicBool,
 }
 
-impl Lines {
-    /// Brings the line breaks up to date with `text` at `width` (a resize re-wraps).
-    fn update(&mut self, text: &[char], width: usize) {
-        if width != self.width || self.starts.is_empty() {
-            self.width = width;
-            self.starts = vec![0];
-        }
-        while let Some(next) = next_break(text, *self.starts.last().unwrap_or(&0), width) {
-            self.starts.push(next);
+impl SyncTerm {
+    fn new() -> Self {
+        Self {
+            term: Term::buffered_stderr(),
+            in_frame: AtomicBool::new(false),
         }
     }
 
-    /// The `[start, end)` range of the line containing `cursor`.
-    fn line_at(&self, text: &[char], cursor: usize) -> (usize, usize) {
-        let i = self
-            .starts
-            .partition_point(|&s| s <= cursor)
-            .saturating_sub(1);
-        let start = self.starts.get(i).copied().unwrap_or(0);
-        let end = self.starts.get(i + 1).copied().unwrap_or(text.len());
-        (start, end)
+    /// Opens the synchronized update if this is the frame's first output.
+    fn begin(&self) -> io::Result<()> {
+        if self.in_frame.swap(true, atomic::Ordering::Relaxed) {
+            Ok(())
+        } else {
+            self.term.write_str(BEGIN_SYNC)
+        }
     }
 }
 
-/// Where the line starting at `start` ends (the next line's start): after a
-/// paragraph break, else after the last space that fits in `width`, else a
-/// hard break at `width`. `None` if the rest fits, i.e. it's the last line.
-fn next_break(text: &[char], start: usize, width: usize) -> Option<usize> {
+impl TermLike for SyncTerm {
+    fn width(&self) -> u16 {
+        self.term.size().1
+    }
+
+    fn height(&self) -> u16 {
+        self.term.size().0
+    }
+
+    fn move_cursor_up(&self, n: usize) -> io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_up(n)
+    }
+
+    fn move_cursor_down(&self, n: usize) -> io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_down(n)
+    }
+
+    fn move_cursor_right(&self, n: usize) -> io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_right(n)
+    }
+
+    fn move_cursor_left(&self, n: usize) -> io::Result<()> {
+        self.begin()?;
+        self.term.move_cursor_left(n)
+    }
+
+    fn write_line(&self, s: &str) -> io::Result<()> {
+        self.begin()?;
+        self.term.write_line(s)
+    }
+
+    fn write_str(&self, s: &str) -> io::Result<()> {
+        self.begin()?;
+        self.term.write_str(s)
+    }
+
+    fn clear_line(&self) -> io::Result<()> {
+        self.begin()?;
+        self.term.clear_line()
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        if self.in_frame.swap(false, atomic::Ordering::Relaxed) {
+            self.term.write_str(END_SYNC)?;
+        }
+        self.term.flush()
+    }
+}
+
+/// Columns a char takes in the preview: tabs expand, control chars vanish.
+fn char_width(c: char) -> usize {
+    match c {
+        '\t' => TAB_WIDTH,
+        c if c.is_control() => 0,
+        c => measure_text_width(c.encode_utf8(&mut [0; 4])),
+    }
+}
+
+/// Splits `source` into display lines of at most `width` columns, as byte
+/// ranges: at newlines, then at the last space that fits, else mid-word.
+/// Ranges exclude the newline (and a CRLF's `\r`); blank lines are empty.
+fn wrap(source: &str, width: usize) -> Vec<Range<usize>> {
     let width = width.max(1);
-    let window = &text[start..text.len().min(start + width + 1)];
-    if let Some(i) = window
-        .iter()
-        .take(width)
-        .position(|&c| c == PARAGRAPH_BREAK)
-    {
-        return Some(start + i + 1);
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for raw in source.split('\n') {
+        let line_end = offset + raw.trim_end_matches('\r').len();
+        let mut start = offset;
+        let mut cols = 0;
+        // byte offset just after the last space in the current segment
+        let mut after_space = None;
+        for (i, c) in source[offset..line_end].char_indices() {
+            let at = offset + i;
+            let w = char_width(c);
+            if cols + w > width && at > start {
+                let end = after_space.unwrap_or(at);
+                lines.push(start..end);
+                start = end;
+                cols = source[start..at].chars().map(char_width).sum();
+                after_space = None;
+            }
+            cols += w;
+            if c == ' ' {
+                after_space = Some(at + 1);
+            }
+        }
+        lines.push(start..line_end);
+        offset += raw.len() + 1;
     }
-    if window.len() <= width {
-        return None;
-    }
-    // the char just past the window may be a space, letting a full-width word fit
-    match window.iter().rposition(|&c| c == ' ') {
-        Some(i) if i > 0 => Some(start + i + 1),
-        _ => Some(start + width),
-    }
+    lines
 }
 
-/// Renders `text[start..end]` with the part before `cursor` (spoken) in
-/// normal brightness and the rest dimmed; trailing spaces/breaks dropped.
-fn render_line(text: &[char], (start, end): (usize, usize), cursor: usize) -> String {
-    let line: String = text[start..end].iter().collect();
-    let line = line.trim_end();
-    let split = line
-        .char_indices()
-        .nth(cursor.saturating_sub(start))
-        .map_or(line.len(), |(i, _)| i);
-    let (spoken, upcoming) = line.split_at(split);
-    // for_stderr: dim based on whether stderr (not stdout) is a terminal
-    format!("{spoken}{}", style(upcoming).for_stderr().dim())
+/// `text` as shown in the preview: tabs expanded, control chars dropped.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(" ".repeat(TAB_WIDTH)),
+            c if c.is_control() => None,
+            c => Some(c.to_string()),
+        })
+        .collect()
+}
+
+/// The `count` display lines of `source` around `cursor` (a byte offset),
+/// the cursor's line in the middle: lines before it normal, lines after
+/// dimmed, and the cursor's line split between the two. Padded with blank
+/// lines at either end so the height never changes.
+fn preview(source: &str, lines: &[Range<usize>], cursor: usize, count: usize) -> String {
+    let mut cursor = cursor.min(source.len());
+    while !source.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let current = lines
+        .partition_point(|l| l.start <= cursor)
+        .saturating_sub(1);
+    // lines shown above the cursor's line
+    let above = count.saturating_sub(1) / 2;
+    let dim = |text: &str| style(printable(text)).for_stderr().dim().to_string();
+    (0..count)
+        .map(|row| {
+            // None (blank padding) above the first line or past the last
+            let index = (current + row).checked_sub(above);
+            let Some(line) = index.and_then(|i| lines.get(i)) else {
+                return String::new();
+            };
+            let text = &source[line.clone()];
+            match row.cmp(&above) {
+                Ordering::Less => printable(text),
+                Ordering::Greater => dim(text),
+                Ordering::Equal => {
+                    let split = cursor.clamp(line.start, line.end) - line.start;
+                    let (spoken, upcoming) = text.split_at(split);
+                    format!("{}{}", printable(spoken), dim(upcoming))
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A smooth playback position in samples. The played-samples counter jumps
-/// in blocks as the audio device pulls buffers, which makes the
-/// highlight stutter; this advances with the wall clock instead, nudged towards the
+/// in blocks as the audio device pulls buffers, which makes the highlight
+/// stutter; this advances with the wall clock instead, nudged towards the
 /// counter, never backwards, and stopping when playback stalls.
 struct Clock {
     samples: f64,
@@ -222,10 +378,18 @@ fn minutes(secs: f64) -> String {
 /// What the bar tracks.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
-    /// Speech being played: bar, times and the current line.
+    /// Speech being played: bar, times and the source preview.
     Playback,
     /// A WAV being written: bar of text synthesised so far.
     Synthesis,
+}
+
+/// The source wrapped to the terminal width (re-wrapped when it changes),
+/// minus blank lines.
+#[derive(Default)]
+struct Wrapped {
+    width: usize,
+    lines: Vec<Range<usize>>,
 }
 
 /// The on-screen display. Hidden (every method a no-op) unless enabled and
@@ -234,23 +398,34 @@ pub struct Display {
     bar: ProgressBar,
     track: Arc<Track>,
     mode: Mode,
+    /// The raw input the paragraphs' source ranges index into.
+    source: String,
+    preview_lines: usize,
     clock: RefCell<Clock>,
-    /// What's on screen (line, bar position, prefix), to skip no-op redraws.
+    /// What's on screen (preview, bar position, prefix), to skip no-op redraws.
     shown: RefCell<(String, u64, String)>,
-    lines: RefCell<Lines>,
+    wrapped: RefCell<Wrapped>,
 }
 
 impl Display {
-    /// Creates the display; `total_chars` estimates the display text's final length.
-    pub fn new(track: Arc<Track>, total_chars: usize, mode: Mode, enabled: bool) -> Self {
+    /// Creates the display; `source` is the raw input `track`'s paragraph
+    /// ranges index into, `preview_lines` how many of its lines to show.
+    pub fn new(
+        track: Arc<Track>,
+        source: String,
+        mode: Mode,
+        enabled: bool,
+        preview_lines: usize,
+    ) -> Self {
         let bar = if enabled && io::stderr().is_terminal() {
-            let template = match mode {
-                Mode::Playback => "{wide_bar} {percent:>3}%  {prefix}\n{msg}",
-                Mode::Synthesis => "{wide_bar} {percent:>3}%  {prefix}",
+            let template = if mode == Mode::Playback && preview_lines > 0 {
+                "{wide_bar} {percent:>3}%  {prefix}\n{msg}"
+            } else {
+                "{wide_bar} {percent:>3}%  {prefix}"
             };
             let bar = ProgressBar::with_draw_target(
-                Some(total_chars as u64),
-                ProgressDrawTarget::stderr_with_hz(REDRAW_HZ),
+                Some(track.total_chars() as u64),
+                ProgressDrawTarget::term_like_with_hz(Box::new(SyncTerm::new()), REDRAW_HZ),
             );
             bar.set_style(
                 ProgressStyle::with_template(template)
@@ -265,9 +440,11 @@ impl Display {
             bar,
             track,
             mode,
+            source,
+            preview_lines,
             clock: RefCell::new(Clock::new(Instant::now())),
             shown: RefCell::default(),
-            lines: RefCell::default(),
+            wrapped: RefCell::default(),
         }
     }
 
@@ -288,26 +465,36 @@ impl Display {
             self.bar.set_prefix("synthesising");
             return;
         }
-        let counter = self.track.played.load(Ordering::Relaxed);
+        let counter = self.track.played.load(atomic::Ordering::Relaxed);
         let played = self.clock.borrow_mut().advance(counter, Instant::now()) as u64;
-        let inner = self.track.inner.lock().expect("track lock poisoned");
-        let position = char_position(&inner.marks, played);
+        let (chars, source_pos) = self.track.position(played);
         let elapsed = played as f64 / f64::from(SAMPLE_RATE);
         let total = self.bar.length().unwrap_or(1).max(1) as f64;
         // estimate the total from the speaking rate so far, once it's settled
-        let estimate = if position > 50.0 && elapsed > 2.0 {
-            format!(" / ~{}", minutes(elapsed * total / position))
+        let estimate = if chars > 50.0 && elapsed > 2.0 {
+            format!(" / ~{}", minutes(elapsed * total / chars))
         } else {
             String::new()
         };
-        let width = Term::stderr().size().1 as usize;
-        let mut lines = self.lines.borrow_mut();
-        lines.update(&inner.text, width);
-        let cursor = position as usize;
-        let message = render_line(&inner.text, lines.line_at(&inner.text, cursor), cursor);
-        drop(lines);
-        drop(inner);
-        let bar_position = (position as u64).min(total as u64);
+        let message = if self.preview_lines > 0 {
+            let width = Term::stderr().size().1 as usize;
+            let mut wrapped = self.wrapped.borrow_mut();
+            if wrapped.width != width || wrapped.lines.is_empty() {
+                // blank lines dropped, so the preview shows only text
+                let mut lines = wrap(&self.source, width);
+                lines.retain(|line| !self.source[line.clone()].trim().is_empty());
+                *wrapped = Wrapped { width, lines };
+            }
+            preview(
+                &self.source,
+                &wrapped.lines,
+                source_pos as usize,
+                self.preview_lines,
+            )
+        } else {
+            String::new()
+        };
+        let bar_position = (chars as u64).min(total as u64);
         let prefix = format!("{}{estimate}", minutes(elapsed));
         let mut shown = self.shown.borrow_mut();
         if shown.1 != bar_position {
@@ -330,9 +517,7 @@ impl Display {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CLOCK_LEAD, Clock, Lines, Mark, STALL, Track, char_position, minutes, render_line,
-    };
+    use super::{CLOCK_LEAD, Clock, STALL, Track, minutes, preview, wrap};
     use std::time::{Duration, Instant};
 
     /// The clock moves at real time between counter jumps, never backwards,
@@ -357,84 +542,70 @@ mod tests {
         for k in 2..20 {
             assert!(clock.advance(12_000, at(500) + STALL * k) <= 12_000.0 + 1.0);
         }
+        assert_eq!(minutes(125.9), "2:05");
     }
 
-    /// Positions interpolate within chunks and clamp at the end.
+    /// Chunks map onto their share of the paragraph's source; the source
+    /// position jumps over gaps between paragraphs (e.g. a code block).
     #[test]
-    fn interpolation() {
-        let track = Track::default();
-        track.add_chunk("abcd", false, 100); // 5 chars incl. space
-        track.add_chunk("efgh", true, 300); // 4 + paragraph break
-        let marks: Vec<Mark> = track.inner.lock().unwrap().marks.clone();
-        assert!((char_position(&marks, 0) - 0.0).abs() < 1e-9);
-        assert!((char_position(&marks, 50) - 2.5).abs() < 1e-9);
-        assert!((char_position(&marks, 100) - 5.0).abs() < 1e-9);
-        assert_eq!(char_position(&marks, 10_000), marks[1].chars_end as f64);
-        assert_eq!(track.synthesized_chars(), 5 + 5);
+    fn source_mapping() {
+        // paragraph 0 is source 0..10, paragraph 1 is 50..60 (a code block between)
+        let track = Track::new([("aaaa bbbb", 0..10), ("cccc", 50..60)]);
+        track.add_chunk(0, "aaaa", false, 100);
+        track.add_chunk(0, "bbbb", true, 100);
+        track.add_chunk(1, "cccc", true, 100);
+        let source = |played| track.position(played).1;
+        assert!((source(0) - 0.0).abs() < 1e-9);
+        // "aaaa " is half the paragraph's 10 chars (incl. separator)
+        assert!((source(50) - 2.5).abs() < 1e-9);
+        assert!((source(100) - 5.0).abs() < 1e-9);
+        assert!((source(199) - 10.0).abs() < 0.1);
+        assert!((source(200) - 50.0).abs() < 1e-9);
+        assert!((source(1_000) - 60.0).abs() < 1e-9);
+        assert_eq!(track.position(1_000).0, 15.0);
+        assert_eq!(track.total_chars(), 15);
     }
 
-    fn chars(s: &str) -> Vec<char> {
-        s.chars().collect()
-    }
-
-    /// Word wrap: breaks at spaces, paragraph breaks always break, long words
-    /// hard-break, and the last line stays open.
+    /// Lines break at newlines, then at spaces, then mid-word; blank lines
+    /// and CRLF endings are handled.
     #[test]
     fn wrapping() {
-        let text = chars("the quick brown fox\njumps over supercalifragilistic");
-        let mut lines = Lines::default();
-        lines.update(&text, 10);
-        let rendered: Vec<String> = lines
-            .starts
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| {
-                let end = lines.starts.get(i + 1).copied().unwrap_or(text.len());
-                text[s..end]
-                    .iter()
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect();
+        let source = "the quick brown fox\r\n\njumps supercalifragilistic\n";
+        let lines: Vec<&str> = wrap(source, 10).into_iter().map(|r| &source[r]).collect();
         assert_eq!(
-            rendered,
+            lines,
             [
-                "the quick",
+                "the quick ",
                 "brown fox",
-                "jumps over",
+                "",
+                "jumps ",
                 "supercalif",
-                "ragilistic"
+                "ragilistic",
+                ""
             ]
         );
-        assert_eq!(lines.line_at(&text, 12), (10, 20));
     }
 
-    /// Appending text extends the wrap identically to wrapping it all at once.
+    /// The cursor's line sits in the middle, split normal/dim; earlier lines
+    /// are normal, later ones dim, with blank padding at the top.
     #[test]
-    fn wrapping_incremental() {
-        let full = chars("one two three four five six seven eight nine ten\neleven twelve");
-        let mut whole = Lines::default();
-        whole.update(&full, 12);
-        let mut parts = Lines::default();
-        for n in [5, 17, 30, 49, full.len()] {
-            parts.update(&full[..n], 12);
-        }
-        assert_eq!(parts.starts, whole.starts);
-        // a resize re-wraps from scratch
-        parts.update(&full, 30);
-        assert_ne!(parts.starts, whole.starts);
-    }
-
-    /// The spoken part is plain, the rest dimmed; trailing break dropped.
-    #[test]
-    fn rendering() {
+    fn previewing() {
         console::set_colors_enabled_stderr(true);
-        let text = chars("hello world\nnext");
-        let line = render_line(&text, (0, 12), 6);
-        assert_eq!(console::strip_ansi_codes(&line), "hello world");
-        assert!(line.starts_with("hello "), "{line:?}");
-        assert_ne!(line, "hello world", "upcoming part should be styled");
-        assert_eq!(minutes(125.9), "2:05");
+        let source = "# Title\n\nfirst line\nsecond line\n```\ncode\n```";
+        let lines = wrap(source, 40);
+        let at = source.find("second").unwrap() + 3;
+        let shown = preview(source, &lines, at, 5);
+        let plain: Vec<String> = shown
+            .lines()
+            .map(|l| console::strip_ansi_codes(l).into_owned())
+            .collect();
+        assert_eq!(plain, ["", "first line", "second line", "```", "code"]);
+        let rows: Vec<&str> = shown.lines().collect();
+        assert_eq!(rows[1], "first line", "earlier lines aren't styled");
+        assert!(rows[2].starts_with("sec\u{1b}["), "{:?}", rows[2]);
+        assert_ne!(rows[4], "code", "later lines are dimmed");
+        // at the very top, the first line is in the middle
+        let top = preview(source, &lines, 0, 5);
+        assert!(top.starts_with("\n\n"), "{top:?}");
     }
 }

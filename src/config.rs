@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_VOICE: &str = "bf_emma";
 /// The int8 export: 92 MB, ~430 MB resident, ~0.4s of compute per second of speech.
 pub const DEFAULT_MODEL: &str = "model_quantized";
+/// Source lines shown under the progress bar while reading.
+pub const DEFAULT_PREVIEW_LINES: usize = 5;
 /// Hugging Face repo with Kokoro-82M v1.0 ONNX exports and voice packs.
 pub const DEFAULT_REPO: &str = "onnx-community/Kokoro-82M-v1.0-ONNX";
 /// Pinned so an upstream change can never alter (or break) what's cached.
@@ -35,6 +37,8 @@ pub struct FileConfig {
     pub normalize: Option<bool>,
     /// Show the progress bar and current line (when stderr is a terminal).
     pub progress: Option<bool>,
+    /// Lines of the source shown under the progress bar, the current one in the middle.
+    pub preview_lines: Option<usize>,
     /// Whole-word, case-insensitive respellings, e.g. `Logfire = "log fire"`.
     #[serde(default)]
     pub pronounce: BTreeMap<String, String>,
@@ -74,6 +78,9 @@ pub struct Overrides {
     /// Phonemizer language (en-gb, en-us, fr, es, …); default from the voice's first letter
     #[arg(short, long)]
     pub lang: Option<String>,
+    /// Lines of the source to show while reading, the current one in the middle [default: 5]
+    #[arg(long)]
+    pub preview_lines: Option<usize>,
 }
 
 /// Which model file to synthesise with.
@@ -98,6 +105,7 @@ pub struct Settings {
     pub builtin_rules: bool,
     pub normalize: bool,
     pub progress: bool,
+    pub preview_lines: usize,
     pub pronounce: BTreeMap<String, String>,
     pub rules: Vec<Rule>,
 }
@@ -153,6 +161,10 @@ impl Settings {
             builtin_rules: file.builtin_rules.unwrap_or(true),
             normalize: file.normalize.unwrap_or(true),
             progress: file.progress.unwrap_or(true),
+            preview_lines: overrides
+                .preview_lines
+                .or(file.preview_lines)
+                .unwrap_or(DEFAULT_PREVIEW_LINES),
             pronounce: file.pronounce,
             rules: file.rules,
         })
