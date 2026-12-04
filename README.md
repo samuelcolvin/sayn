@@ -1,21 +1,38 @@
 # sayn
 
-`sayn` (pronounced "sane"), standing for "say nicely", reads text files aloud with a local neural voice: a nicer macOS `say`.
+`sayn` (pronounced "sane"), standing for "say nicely", reads text files aloud with
+a local neural voice: a nicer macOS `say`.
 
 It runs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) on
 ONNX Runtime, entirely offline after a one-off ~92 MB download, and starts
 speaking about two seconds after launch while the rest of the text is
 synthesised in the background.
 
-```bash
-cargo install --path .
+## Install
 
-sayn notes.md                     # Markdown is stripped (code blocks skipped)
-sayn -v bf_emma -s 1.2 report.txt # another voice, 20% faster
-pbpaste | sayn                    # stdin
-sayn -t "Hello there"             # literal text
-sayn -o out.wav notes.md          # write a WAV instead of playing
-sayn --print-text notes.md        # show what will be spoken, after rules
+You need a recent Rust toolchain (edition 2024; install one with [rustup](https://rustup.rs)).
+Then:
+
+```bash
+git clone https://github.com/samuelcolvin/sayn
+cd sayn
+cargo install --path .
+```
+
+This puts `sayn` in `~/.cargo/bin`, which rustup adds to your `PATH`. The first build
+also downloads a prebuilt ONNX Runtime library (via the `ort` crate), so it needs
+network access. The voice model (~92 MB) downloads separately, the first time `sayn`
+speaks. To update after pulling changes, run the same command again.
+
+## Usage
+
+```bash
+sayn notes.md                       # Markdown is stripped (code blocks skipped)
+sayn -v bm_daniel -s 1.2 report.txt # another voice, 20% faster
+pbpaste | sayn                      # stdin
+sayn -t "Hello there"               # literal text
+sayn -o out.wav notes.md            # write a WAV instead of playing
+sayn --print-text notes.md          # show what will be spoken, after rules
 sayn --list-voices
 ```
 
@@ -83,6 +100,10 @@ used instead.
 make lint   # cargo fmt + clippy (pedantic)
 make test
 ```
+
+## License
+
+MIT. The Kokoro model weights are Apache-2.0.
 
 If `DEFAULT_REVISION` changes, regenerate `src/checksums.txt` from each file's LFS
 `oid` in `https://huggingface.co/api/models/<repo>/tree/<revision>/<dir>?expand=true`

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "sayn (pronounced \"sane\"): read text files aloud with local Kokoro TTS, a nicer `say`"
 license = "MIT"
+repository = "https://github.com/samuelcolvin/sayn"
 
 [dependencies]
 anyhow = "1"
