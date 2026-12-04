@@ -5,6 +5,10 @@ edition = "2024"
 description = "sayn (pronounced \"sane\"): read text files aloud with local Kokoro TTS, a nicer `say`"
 license = "MIT"
 repository = "https://github.com/samuelcolvin/sayn"
+readme = "README.md"
+keywords = ["tts", "text-to-speech", "kokoro", "speech", "cli"]
+categories = ["command-line-utilities", "multimedia::audio"]
+exclude = [".pre-commit-config.yaml", "AGENTS.md", "Makefile"]
 
 [dependencies]
 anyhow = "1"

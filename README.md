@@ -11,18 +11,24 @@ synthesised in the background.
 ## Install
 
 You need a recent Rust toolchain (edition 2024; install one with [rustup](https://rustup.rs)).
-Then:
+Then install from [crates.io](https://crates.io/crates/sayn):
+
+```bash
+cargo install sayn
+```
+
+This puts `sayn` in `~/.cargo/bin`, which rustup adds to your `PATH`. The build
+also downloads a prebuilt ONNX Runtime library (via the `ort` crate), so it needs
+network access. The voice model (~92 MB) downloads separately, the first time `sayn`
+speaks. To upgrade to the latest release, run the same command again.
+
+To install the development version from a checkout instead:
 
 ```bash
 git clone https://github.com/samuelcolvin/sayn
 cd sayn
-cargo install --path .
+make install  # cargo install --path . --locked
 ```
-
-This puts `sayn` in `~/.cargo/bin`, which rustup adds to your `PATH`. The first build
-also downloads a prebuilt ONNX Runtime library (via the `ort` crate), so it needs
-network access. The voice model (~92 MB) downloads separately, the first time `sayn`
-speaks. To update after pulling changes, run the same command again.
 
 ## Usage
 
