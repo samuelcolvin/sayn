@@ -1,0 +1,41 @@
+[package]
+name = "sayn"
+version = "0.1.0"
+edition = "2024"
+description = "sayn (pronounced \"sane\"): read text files aloud with local Kokoro TTS, a nicer `say`"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+# only for its pure-Rust Kokoro phonemizer; inference runs on ONNX Runtime
+any-tts = { version = "0.2", default-features = false, features = ["kokoro"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+fancy-regex = "0.17"
+# prebuilt static ONNX Runtime fetched at build time, so nothing to bundle
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.12", features = ["blocking"] }
+rodio = "0.21.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# NeMo-derived text normalisation: money, units, dates, ordinals…
+text-processing-rs = "0.3.4"
+toml = "0.8"
+
+[lints.clippy]
+dbg_macro = "warn"
+use_self = "warn"
+allow_attributes = "warn"
+undocumented_unsafe_blocks = "warn"
+redundant_clone = "warn"
+absolute_paths = "warn"
+pedantic = { level = "warn", priority = -1 }
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+doc_markdown = "allow"
+match_same_arms = "allow"
+missing_errors_doc = "allow"
+similar_names = "allow"
+too_many_lines = "allow"

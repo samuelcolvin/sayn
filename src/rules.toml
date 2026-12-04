@@ -1,0 +1,129 @@
+# Built-in rewrite rules for English, applied in order after the user's own
+# rules and before text-processing-rs normalisation (which already handles
+# money, units, dates, times, ordinals, fractions, "e.g.", "Mr." etc.).
+# These cover what it misses. Same format as `[[rules]]` in config.toml;
+# `tests` pairs are [input, output after *all* built-in rules] and are checked
+# by `cargo test`.
+
+# URLs: read just the host ("pydantic dot dev" after normalisation)
+[[rules]]
+pattern = '\bhttps?://(?:www\.)?([^/\s]+?)(?:/\S*?)?(?=[.,;:!?)\]]*(?:\s|$))'
+replace = '$1'
+tests = [
+    ["See https://pydantic.dev/logfire for details.", "See pie dantic.dev for details."],
+    ["(https://www.example.com/a?b=c).", "(example.com)."],
+]
+
+# "£3.5bn" -> "£3.5 billion" (normalisation knows m, k and "billion", not "bn")
+[[rules]]
+pattern = '([$£€])\s?(\d+(?:\.\d+)?)\s?bn\b'
+replace = '${1}${2} billion'
+tests = [["£3.5bn and $2bn", "£3.5 billion and $2 billion"]]
+
+# "3x faster" -> "3 times faster"; hex like 0x1F is left alone
+[[rules]]
+pattern = '\b(\d+(?:\.\d+)?)x\b'
+replace = '$1 times'
+tests = [["It is 3x faster, 0x1F", "It is 3 times faster, 0x1F"]]
+
+# "~5%" -> "about 5%"
+[[rules]]
+pattern = '~\s?(?=[$£€]?\d)'
+replace = 'about '
+tests = [["~5% growth, ~ $10", "about 5% growth, about $10"]]
+
+# "±2" -> "plus or minus 2"
+[[rules]]
+pattern = '±\s?'
+replace = 'plus or minus '
+tests = [["±2", "plus or minus 2"]]
+
+# "3 × 4" -> "3 times 4"
+[[rules]]
+pattern = '(?<=\d)\s?×\s?(?=\d)'
+replace = ' times '
+tests = [["3 × 4", "3 times 4"]]
+
+# "v2" -> "version 2"
+[[rules]]
+pattern = '\b[vV](\d+(?:\.\d+)*)\b'
+replace = 'version $1'
+tests = [["v1 and v2.11.3", "version 1 and version 2 point 11 point 3"]]
+
+# version numbers "2.11.3" -> "2 point 11 point 3"
+[[rules]]
+pattern = '\b(\d+)\.(\d+)\.(\d+)\b'
+replace = '$1 point $2 point $3'
+tests = [["Version 2.11.3 is out.", "Version 2 point 11 point 3 is out."]]
+
+# numeric ranges "10-20", "$5–10" -> "to"; not ISO dates, times or phone-like runs
+[[rules]]
+pattern = '(?<![\d.:/-])([$£€]?\d+(?:\.\d+)?)\s?[-–—]\s?(\d+(?:\.\d+)?)(?![\d:/-]|\.\d)'
+replace = '$1 to $2'
+tests = [
+    ["Pages 10-20, $5–10, years 2020-2024.", "Pages 10 to 20, $5 to 10, years 2020 to 2024."],
+    ["Born 1999-12-31 at 10:00-11:30", "Born 1999-12-31 at 10:00-11:30"],
+]
+
+# "€20/month" -> "€20 per month" (a number, then a word of 2+ letters)
+[[rules]]
+pattern = '(?<=\d)\s?/\s?(?=[A-Za-z]{2,}\b)'
+replace = ' per '
+tests = [["€20/month, 24/7, 1/2", "€20 per month, 24/7, 1/2"]]
+
+# ratios of single digits "1:1" -> "1 to 1" (clock times have 2-digit minutes)
+[[rules]]
+pattern = '\b(\d):(\d)\b'
+replace = '$1 to $2'
+tests = [["Alice 1:1 at 9:05", "Alice 1 to 1 at 9:05"]]
+
+# "w/o" -> "without", "w/ Eve" -> "with Eve"
+[[rules]]
+pattern = '(?i)\bw/o\b'
+replace = 'without'
+tests = [["w/o sugar", "without sugar"]]
+
+[[rules]]
+pattern = '(?i)\bw/\s*(?=\w)'
+replace = 'with '
+tests = [["Coffee w/Eve, w/ Bob", "Coffee with Eve, with Bob"]]
+
+# "and/or" -> "and or"; other word/word -> "or" (2+ letters, so km/h and m/s survive)
+[[rules]]
+pattern = '(?i)\band/or\b'
+replace = 'and or'
+tests = [["tea and/or coffee", "tea and or coffee"]]
+
+[[rules]]
+pattern = '\b([A-Za-z]{2,})/([A-Za-z]{2,})\b'
+replace = '$1 or $2'
+tests = [["yes/no at 200 km/h", "yes or no at 200 km/h"]]
+
+# arrows
+[[rules]]
+pattern = '\s*(?:->|→|=>)\s*'
+replace = ' to '
+tests = [["A -> B → C", "A to B to C"]]
+
+# names Kokoro mispronounces, respelled by ear
+[[rules]]
+pattern = '(?i)\blogfire\b'
+replace = 'log fire'
+tests = [["Logfire roadmap", "log fire roadmap"]]
+
+[[rules]]
+pattern = '(?i)\bpydantic\b'
+replace = 'pie dantic'
+tests = [["Pydantic AI", "pie dantic AI"]]
+
+# acronyms said as words (the phonemizer spells unknown capitals out letter
+# by letter, which is right for API, SDK, HTTP…)
+[[rules]]
+pattern = '\bJSON\b'
+replace = 'jason'
+tests = [["JSON over HTTP", "jason over HTTP"]]
+
+[[rules]]
+pattern = '\bYAML\b'
+replace = 'yamel'
+tests = [["YAML files", "yamel files"]]
