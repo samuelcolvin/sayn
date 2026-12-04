@@ -1,6 +1,6 @@
 # sayn
 
-`sayn` (pronounced "sane") reads text files aloud with a local neural voice: a nicer macOS `say`.
+`sayn` (pronounced "sane"), standing for "say nicely", reads text files aloud with a local neural voice: a nicer macOS `say`.
 
 It runs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) on
 ONNX Runtime, entirely offline after a one-off ~92 MB download, and starts

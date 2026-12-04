@@ -1,7 +1,7 @@
-# CLAUDE.md
+# AGENTS.md
 
-`sayn` (pronounced "sane", repo `say-nicely`) is a CLI that reads text aloud
-with local Kokoro-82M TTS. It started from nextcall's `src/kokoro.rs`.
+`sayn` (pronounced "sane") is a CLI that reads text aloud with local
+Kokoro-82M TTS. It started from nextcall's `src/kokoro.rs`.
 
 ## Layout
 
