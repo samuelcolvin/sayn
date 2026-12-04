@@ -1,8 +1,10 @@
 //! Audio output: streaming playback of synthesised chunks as they arrive, or
-//! a WAV file, both reporting progress. Samples are mono f32 at [`kokoro::SAMPLE_RATE`].
+//! a WAV file, both reporting progress, plus pitch-preserving speed changes.
+//! Samples are mono f32 at [`SAMPLE_RATE`].
 use anyhow::{Result, anyhow};
 use rodio::buffer::SamplesBuffer;
 use rodio::{ChannelCount, OutputStreamBuilder, SampleRate, Sink, Source};
+use std::f32::consts::TAU;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,11 +13,68 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use crate::kokoro::SAMPLE_RATE;
+use crate::phonon::SAMPLE_RATE;
 
 /// `ms` milliseconds of silence, appended after paragraphs.
 pub fn silence(ms: u32) -> Vec<f32> {
     vec![0.0; (SAMPLE_RATE * ms / 1000) as usize]
+}
+
+/// WSOLA frame length: 40 ms, long enough to hold a couple of pitch periods.
+const FRAME: usize = 960;
+/// Output hop between frames: half a frame, where Hann windows sum to one.
+const HOP: usize = FRAME / 2;
+/// How far either side of its ideal position a frame may move to line up.
+const TOLERANCE: usize = 240;
+
+/// Changes the speed of speech by `speed` (2.0 = twice as fast) without
+/// changing its pitch, by WSOLA: overlap-adding windowed frames read at
+/// `speed` times the output rate, each nudged to best continue the previous
+/// one. Phonon has no speed control of its own. Returns `samples` as-is at 1.0.
+pub fn time_stretch(samples: &[f32], speed: f32) -> Vec<f32> {
+    if (speed - 1.0).abs() < 1e-3 || samples.len() < FRAME + 2 * TOLERANCE {
+        return samples.to_vec();
+    }
+    let window: Vec<f32> = (0..FRAME)
+        .map(|i| 0.5 - 0.5 * (TAU * i as f32 / FRAME as f32).cos())
+        .collect();
+    let frames = ((samples.len() - FRAME) as f32 / (HOP as f32 * speed)) as usize + 1;
+    let mut out = vec![0.0; (frames - 1) * HOP + FRAME];
+    let mut weight = vec![0.0; out.len()];
+    // start of the previous frame in `samples`
+    let mut prev = 0;
+    for k in 0..frames {
+        let ideal = (k as f32 * HOP as f32 * speed) as usize;
+        let start = if k == 0 {
+            0
+        } else {
+            // what would naturally follow the previous frame, to line up against
+            let natural = (prev + HOP).min(samples.len() - FRAME);
+            let lo = ideal.saturating_sub(TOLERANCE);
+            let hi = (ideal + TOLERANCE).min(samples.len() - FRAME);
+            let score = |pos: usize| -> f32 {
+                samples[pos..pos + HOP]
+                    .iter()
+                    .zip(&samples[natural..natural + HOP])
+                    .map(|(a, b)| a * b)
+                    .sum()
+            };
+            (lo..=hi.max(lo))
+                .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+                .unwrap_or(ideal)
+        };
+        for (i, w) in window.iter().enumerate() {
+            out[k * HOP + i] += samples[start + i] * w;
+            weight[k * HOP + i] += w;
+        }
+        prev = start;
+    }
+    for (sample, w) in out.iter_mut().zip(&weight) {
+        if *w > 1e-3 {
+            *sample /= w;
+        }
+    }
+    out
 }
 
 /// How often playback redraws the progress display while waiting.
@@ -128,7 +187,7 @@ fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{silence, wav_bytes};
+    use super::{TAU, silence, time_stretch, wav_bytes};
 
     /// Header sizes match the sample count; samples are clamped.
     #[test]
@@ -140,5 +199,29 @@ mod tests {
         assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), 32767);
         assert_eq!(i16::from_le_bytes([wav[48], wav[49]]), -32767);
         assert_eq!(silence(500).len(), 12_000);
+    }
+
+    /// Stretching scales the length and keeps a tone's pitch (zero crossings
+    /// per second); 1.0 is a no-op.
+    #[test]
+    fn stretch() {
+        let tone: Vec<f32> = (0..24_000)
+            .map(|i| (TAU * 200.0 * i as f32 / 24_000.0).sin())
+            .collect();
+        assert_eq!(time_stretch(&tone, 1.0), tone);
+        let crossings = |s: &[f32]| s.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        for speed in [0.5, 1.5, 2.0] {
+            let out = time_stretch(&tone, speed);
+            let expected = 24_000.0 / speed;
+            assert!(
+                (out.len() as f32 - expected).abs() < 1_000.0,
+                "{speed}: {}",
+                out.len()
+            );
+            // 200 Hz for out.len() samples
+            let want = 200.0 * out.len() as f32 / 24_000.0;
+            let got = crossings(&out) as f32;
+            assert!((got - want).abs() < want * 0.05, "{speed}: {got} vs {want}");
+        }
     }
 }

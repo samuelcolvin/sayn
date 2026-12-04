@@ -16,7 +16,7 @@ use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::kokoro::SAMPLE_RATE;
+use crate::phonon::SAMPLE_RATE;
 
 /// Redraw rate cap. Redraws only happen when something visible changes
 /// (~15/s while speaking), so this just has to be high enough never to drop one.
