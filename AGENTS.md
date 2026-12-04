@@ -24,3 +24,12 @@ why, and any foot-guns (trait impl methods excepted). Comments and field
 docstrings should mostly be 1 line, at most 3; function docstrings ≤ 5 lines.
 Keep docs up to date when changing code. Examples only on public items, ≤ 8
 lines, and they must run in tests.
+
+## Releasing
+
+CI (`.github/workflows/ci.yml`) lints and tests every push and PR, and publishes
+to crates.io with trusted publishing (OIDC, no token) when a tag is pushed:
+
+1. Bump `version` in `Cargo.toml`, run `make lint` (updates `Cargo.lock`), commit and push
+2. Create a GitHub release with tag `vX.Y.Z` matching that version (or `git tag vX.Y.Z && git push --tags`)
+3. The `release` job checks the tag matches `Cargo.toml`, then runs `cargo publish`
