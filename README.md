@@ -1,5 +1,9 @@
 # sayn
 
+[![CI](https://github.com/samuelcolvin/sayn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/samuelcolvin/sayn/actions/workflows/ci.yml?query=branch%3Amain)
+[![crates.io](https://img.shields.io/crates/v/sayn.svg)](https://crates.io/crates/sayn)
+[![license](https://img.shields.io/github/license/samuelcolvin/sayn.svg)](https://github.com/samuelcolvin/sayn/blob/main/LICENSE)
+
 `sayn` (pronounced "sane"), standing for "say nicely", reads text files aloud with
 a local neural voice: a nicer macOS `say`.
 
