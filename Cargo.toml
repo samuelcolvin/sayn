@@ -2,26 +2,24 @@
 name = "sayn"
 version = "0.1.1"
 edition = "2024"
-description = "sayn (pronounced \"sane\"): read text files aloud with local Kokoro TTS, a nicer `say`"
+description = "sayn (pronounced \"sane\"): read text files aloud with local Phonon TTS, a nicer `say`"
 license = "MIT"
 repository = "https://github.com/samuelcolvin/sayn"
 readme = "README.md"
-keywords = ["tts", "text-to-speech", "kokoro", "speech", "cli"]
+keywords = ["tts", "text-to-speech", "phonon", "speech", "cli"]
 categories = ["command-line-utilities", "multimedia::audio"]
 exclude = [".pre-commit-config.yaml", "AGENTS.md", "Makefile"]
 
 [dependencies]
 anyhow = "1"
-# only for its pure-Rust Kokoro phonemizer; inference runs on ONNX Runtime
-any-tts = { version = "0.2", default-features = false, features = ["kokoro"] }
 clap = { version = "4", features = ["derive"] }
 console = "0.16"
 ctrlc = "3.5"
 dirs = "6"
 fancy-regex = "0.17"
 indicatif = "0.18"
-# prebuilt static ONNX Runtime fetched at build time, so nothing to bundle
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["std", "download-binaries", "tls-rustls"] }
+# Phonon inference in pure Rust; `hf` for its tokenizer, downloads are our own
+ptts = { version = "0.8.1", features = ["hf"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.12", features = ["blocking"] }
 rodio = "0.21.1"

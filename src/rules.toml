@@ -114,7 +114,7 @@ pattern = '\s*(?:->|→|=>)\s*'
 replace = ' to '
 tests = [["A -> B → C", "A to B to C"]]
 
-# names Kokoro mispronounces, respelled by ear
+# names TTS voices mispronounce, respelled by ear (originally for Kokoro)
 [[rules]]
 pattern = '(?i)\blogfire\b'
 replace = 'log fire'
@@ -125,8 +125,8 @@ pattern = '(?i)\bpydantic\b'
 replace = 'pie dantic'
 tests = [["Pydantic AI", "pie dantic AI"]]
 
-# acronyms said as words (the phonemizer spells unknown capitals out letter
-# by letter, which is right for API, SDK, HTTP…)
+# acronyms said as words (unknown capitals are spelt out letter by letter,
+# which is right for API, SDK, HTTP…)
 [[rules]]
 pattern = '\bJSON\b'
 replace = 'jason'

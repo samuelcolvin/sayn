@@ -1,10 +1,10 @@
-//! `sayn` (pronounced "sane"): read text files (or stdin) aloud with local Kokoro TTS — a
+//! `sayn` (pronounced "sane"): read text files (or stdin) aloud with local Phonon TTS — a
 //! nicer macOS `say`. Text goes through Markdown stripping, rewrite rules and
 //! number/money/date normalisation (see `text`), then is synthesised chunk by
 //! chunk on a worker thread while earlier chunks play.
 mod audio;
 mod config;
-mod kokoro;
+mod phonon;
 mod progress;
 mod text;
 
@@ -23,7 +23,7 @@ use config::{Overrides, Settings};
 /// Pause after each paragraph, heading and list item.
 const PARAGRAPH_PAUSE_MS: u32 = 350;
 
-/// Read text aloud with local Kokoro TTS: a nicer `say`.
+/// Read text aloud with local Phonon TTS: a nicer `say`.
 ///
 /// Settings come from ~/.config/sayn/config.toml (see --config), overridden by flags.
 #[derive(Parser)]
@@ -52,12 +52,9 @@ struct Cli {
     /// List the available voices and exit
     #[arg(long)]
     list_voices: bool,
-    /// Print the text as it will be spoken (after rules and normalisation) and exit
+    /// Print the text as the model will read it (after rules and normalisation) and exit
     #[arg(long)]
     print_text: bool,
-    /// Print each sentence's phonemes and exit; useful when writing respellings
-    #[arg(long)]
-    print_phonemes: bool,
     /// Don't show the progress bar and current line
     #[arg(long)]
     no_progress: bool,
@@ -66,9 +63,7 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.list_voices {
-        for (language, voices) in kokoro::VOICES {
-            println!("{language}: {}", voices.join(" "));
-        }
+        list_voices();
         return Ok(());
     }
 
@@ -87,15 +82,10 @@ fn main() -> Result<()> {
         .collect();
     let paragraphs: Vec<String> = prepared.iter().map(|(text, _)| text.clone()).collect();
     if cli.print_text {
-        println!("{}", paragraphs.join("\n\n"));
-        return Ok(());
-    }
-    if cli.print_phonemes {
-        for sentence in paragraphs.iter().flat_map(|p| text::sentences(p)) {
-            match kokoro::phonemes(sentence, &settings.lang) {
-                Ok(phonemes) => println!("{sentence}\n  {phonemes}"),
-                Err(err) => println!("{sentence}\n  (skipped: {err})"),
-            }
+        let normalization = phonon::normalization(&settings.lang);
+        for (i, paragraph) in paragraphs.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "\n" };
+            println!("{sep}{}", normalization.apply(paragraph));
         }
         return Ok(());
     }
@@ -104,7 +94,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let files = kokoro::ensure_files(&settings)?;
+    let files = phonon::ensure_files(&settings)?;
     let track = Arc::new(progress::Track::new(
         prepared
             .iter()
@@ -131,10 +121,11 @@ fn main() -> Result<()> {
 
     // bounded: synthesis runs at most two chunks ahead of playback
     let (tx, rx) = mpsc::sync_channel(2);
-    let (lang, speed) = (settings.lang.clone(), settings.speed);
     let worker_track = Arc::clone(&track);
+    let (quant, lang, speed) = (settings.quant, settings.lang.clone(), settings.speed);
     let worker = thread::spawn(move || {
-        let result = synthesize_all(&files, &paragraphs, &lang, speed, &worker_track, &tx);
+        let result = phonon::Phonon::load(&files, quant, &lang, speed)
+            .and_then(|model| synthesize_all(&model, &paragraphs, &worker_track, &tx));
         if let Err(err) = result {
             let _ = tx.send(Err(err));
         }
@@ -151,24 +142,22 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Loads the model and sends each chunk's samples to `tx` in order, with a
-/// pause appended after paragraphs, recording each in `track` for the
-/// progress display. Stops quietly if the receiver hangs up.
+/// Sends each chunk's samples to `tx` in order, with a pause appended after
+/// paragraphs, recording each in `track` for the progress display. Errors
+/// with "playback stopped" if the receiver hangs up.
 fn synthesize_all(
-    files: &kokoro::ModelFiles,
+    model: &phonon::Phonon,
     paragraphs: &[String],
-    lang: &str,
-    speed: f32,
     track: &progress::Track,
     tx: &mpsc::SyncSender<Result<Vec<f32>>>,
 ) -> Result<()> {
-    let mut model = kokoro::Kokoro::load(files)?;
     text::for_each_chunk(
         paragraphs,
-        |s| kokoro::token_ids(s, lang),
-        kokoro::MAX_TOKENS,
+        |s| model.count_tokens(s),
+        phonon::TARGET_TOKENS,
+        phonon::MAX_TOKENS,
         |paragraph, chunk| {
-            let mut samples = model.synthesize(&chunk.ids, speed)?;
+            let mut samples = model.synthesize(&chunk.text)?;
             if chunk.pause_after {
                 samples.extend(audio::silence(PARAGRAPH_PAUSE_MS));
             }
@@ -177,6 +166,31 @@ fn synthesize_all(
                 .map_err(|_| anyhow!("playback stopped"))
         },
     )
+}
+
+/// Prints the catalog's voices grouped by locale, English first, with descriptions.
+fn list_voices() {
+    println!(
+        "Phonon 31m (the default model) speaks English; other languages need a Phonon 40m model.\n"
+    );
+    let mut locales: Vec<&str> = phonon::VOICES
+        .iter()
+        .map(|v| v.locale.as_deref().unwrap_or("other"))
+        .collect();
+    locales.sort_by_key(|l| (!l.starts_with("en"), *l));
+    locales.dedup();
+    for locale in locales {
+        println!("{locale}:");
+        for voice in phonon::VOICES
+            .iter()
+            .filter(|v| v.locale.as_deref().unwrap_or("other") == locale)
+        {
+            let gender = voice.gender.as_deref().unwrap_or("");
+            let description = voice.description.as_deref().unwrap_or("");
+            println!("  {:<26} {gender:<7} {description}", voice.name);
+        }
+    }
+    println!("\ndefault: the checkpoint's own voice");
 }
 
 /// Applies rewrite rules then (unless disabled) number/money/date normalisation.

@@ -1,32 +1,34 @@
 //! Settings: built-in defaults, overridden by the TOML config file, overridden
 //! by command-line flags. [`Settings::resolve`] is the single place that merges them.
-use any_tts::models::kokoro::phonemizer::language_from_voice;
 use anyhow::{Context, Result, bail};
 use clap::Args;
+use ptts::synth::Quant;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Kokoro voice used when neither the config nor the CLI sets one: British female.
-pub const DEFAULT_VOICE: &str = "bf_emma";
-/// The int8 export: 92 MB, ~430 MB resident, ~0.4s of compute per second of speech.
-pub const DEFAULT_MODEL: &str = "model_quantized";
+use crate::phonon;
+
+/// Voice used when neither the config nor the CLI sets one: young British female.
+pub const DEFAULT_VOICE: &str = "Freya";
+/// 8-bit weights, 65 MB: what Gradium benchmarks and recommends for CPUs.
+pub const DEFAULT_QUANT: &str = "q8";
 /// Source lines shown under the progress bar while reading.
 pub const DEFAULT_PREVIEW_LINES: usize = 5;
-/// Hugging Face repo with Kokoro-82M v1.0 ONNX exports and voice packs.
-pub const DEFAULT_REPO: &str = "onnx-community/Kokoro-82M-v1.0-ONNX";
+/// Hugging Face repo of Phonon 31m, the Apache-2.0 English checkpoint.
+pub const DEFAULT_REPO: &str = "gradium/phonon-31m-en";
 /// Pinned so an upstream change can never alter (or break) what's cached.
-pub const DEFAULT_REVISION: &str = "1939ad2a8e416c0acfeecc08a694d14ef25f2231";
+pub const DEFAULT_REVISION: &str = "92741c5b07d085ff840e26fea8ce43110b87852f";
 
 /// Contents of `config.toml`; every field is optional. Unknown keys are an
 /// error so a typo (e.g. `sped = 1.2`) doesn't silently do nothing.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
-    pub model: Option<String>,
-    pub model_path: Option<PathBuf>,
+    pub quant: Option<String>,
+    pub model_dir: Option<PathBuf>,
     pub voice: Option<String>,
     pub speed: Option<f32>,
     pub lang: Option<String>,
@@ -63,19 +65,19 @@ pub struct Rule {
 /// Settings the CLI can override; also flattened into the clap parser.
 #[derive(Debug, Default, Args)]
 pub struct Overrides {
-    /// Kokoro ONNX variant: model, model_quantized, model_q8f16, model_fp16, model_uint8f16, …
+    /// Model weights: q8 (default, 65 MB), q4k (55 MB) or f32 (103 MB)
     #[arg(short, long)]
-    pub model: Option<String>,
-    /// Local .onnx file to use instead of a downloaded variant (any Kokoro v1.0 export)
-    #[arg(long, conflicts_with = "model")]
-    pub model_path: Option<PathBuf>,
-    /// Voice, e.g. bf_emma (default), bm_daniel, am_michael (see --list-voices)
+    pub quant: Option<String>,
+    /// Local Phonon checkpoint directory to use instead of downloading one
+    #[arg(long)]
+    pub model_dir: Option<PathBuf>,
+    /// Voice, e.g. Freya (default), Hugh, Harper (see --list-voices)
     #[arg(short, long)]
     pub voice: Option<String>,
-    /// Reading speed, 1.0 is normal; e.g. 1.2 is 20% faster
+    /// Reading speed, 0.5 to 2.0; e.g. 1.2 is 20% faster
     #[arg(short, long)]
     pub speed: Option<f32>,
-    /// Phonemizer language (en-gb, en-us, fr, es, …); default from the voice's first letter
+    /// Language of the text (en, fr, de, …), for normalisation; default from the voice
     #[arg(short, long)]
     pub lang: Option<String>,
     /// Lines of the source to show while reading, the current one in the middle [default: 5]
@@ -83,19 +85,20 @@ pub struct Overrides {
     pub preview_lines: Option<usize>,
 }
 
-/// Which model file to synthesise with.
+/// Where the checkpoint comes from.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModelSource {
-    /// A variant name, downloaded from `onnx/<name>.onnx` in the repo.
-    Variant(String),
-    /// A local file, used as-is.
-    Path(PathBuf),
+    /// Downloaded from `repo` at `revision`.
+    Hub,
+    /// A local checkpoint directory, used as-is.
+    Dir(PathBuf),
 }
 
 /// Fully resolved settings, ready to use.
 #[derive(Debug)]
 pub struct Settings {
     pub model: ModelSource,
+    pub quant: Quant,
     pub voice: String,
     pub speed: f32,
     pub lang: String,
@@ -114,36 +117,40 @@ impl Settings {
     /// Merges CLI `overrides` over the config `file` over built-in defaults,
     /// validating values that would otherwise fail obscurely later.
     pub fn resolve(overrides: Overrides, file: FileConfig) -> Result<Self> {
-        // a CLI choice of either model kind beats both config keys
-        let model = match (
-            overrides.model_path,
-            overrides.model,
-            file.model_path,
-            file.model,
-        ) {
-            (Some(path), _, _, _) => ModelSource::Path(path),
-            (None, Some(name), _, _) => ModelSource::Variant(name),
-            (None, None, Some(path), _) => ModelSource::Path(expand_tilde(&path)),
-            (None, None, None, name) => {
-                ModelSource::Variant(name.unwrap_or_else(|| DEFAULT_MODEL.to_owned()))
-            }
+        let model = match overrides.model_dir {
+            Some(dir) => ModelSource::Dir(dir),
+            None => file
+                .model_dir
+                .map_or(ModelSource::Hub, |dir| ModelSource::Dir(expand_tilde(&dir))),
         };
-        if let ModelSource::Variant(name) = &model {
-            check_name("model", name)?;
-        }
+        let quant = match overrides
+            .quant
+            .or(file.quant)
+            .as_deref()
+            .unwrap_or(DEFAULT_QUANT)
+        {
+            "q8" => Quant::Q80,
+            "q4k" => Quant::Q4k,
+            "f32" => Quant::F32,
+            other => bail!("quant must be q8, q4k or f32, got {other:?}"),
+        };
         let voice = overrides
             .voice
             .or(file.voice)
             .unwrap_or_else(|| DEFAULT_VOICE.to_owned());
-        check_name("voice", &voice)?;
-        let speed = overrides.speed.or(file.speed).unwrap_or(1.0);
-        if !(0.25..=4.0).contains(&speed) {
-            bail!("speed must be between 0.25 and 4.0, got {speed}");
+        let catalog_voice = phonon::find_voice(&voice);
+        if catalog_voice.is_none() && voice != phonon::CHECKPOINT_VOICE {
+            bail!("unknown voice {voice:?} (see --list-voices)");
         }
-        let lang = overrides
-            .lang
-            .or(file.lang)
-            .unwrap_or_else(|| language_from_voice(&voice).to_owned());
+        let speed = overrides.speed.or(file.speed).unwrap_or(1.0);
+        if !(0.5..=2.0).contains(&speed) {
+            bail!("speed must be between 0.5 and 2.0, got {speed}");
+        }
+        let lang = overrides.lang.or(file.lang).unwrap_or_else(|| {
+            catalog_voice
+                .and_then(|v| v.language.clone())
+                .unwrap_or_else(|| "en".to_owned())
+        });
         let cache_dir = match file.cache_dir {
             Some(dir) => expand_tilde(&dir),
             None => dirs::cache_dir()
@@ -152,6 +159,7 @@ impl Settings {
         };
         Ok(Self {
             model,
+            quant,
             voice,
             speed,
             lang,
@@ -203,22 +211,10 @@ fn expand_tilde(path: &Path) -> PathBuf {
     }
 }
 
-/// Model and voice names become URL and file-name components, so restrict
-/// them to the characters real names use rather than sanitising.
-fn check_name(what: &str, name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !ok {
-        bail!("invalid {what} name {name:?}: use letters, digits, '_' or '-'");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MODEL, FileConfig, ModelSource, Overrides, Settings};
+    use super::{FileConfig, ModelSource, Overrides, Settings};
+    use ptts::synth::Quant;
     use std::path::PathBuf;
 
     fn file(toml: &str) -> FileConfig {
@@ -229,10 +225,10 @@ mod tests {
     #[test]
     fn defaults() {
         let s = Settings::resolve(Overrides::default(), FileConfig::default()).unwrap();
-        assert_eq!(s.model, ModelSource::Variant(DEFAULT_MODEL.to_owned()));
+        assert_eq!((s.model, s.quant), (ModelSource::Hub, Quant::Q80));
         assert_eq!(
             (s.voice.as_str(), s.lang.as_str(), s.speed),
-            ("bf_emma", "en-gb", 1.0)
+            ("Freya", "en", 1.0)
         );
         assert!(s.builtin_rules && s.normalize);
     }
@@ -240,47 +236,46 @@ mod tests {
     /// CLI beats config beats defaults, field by field.
     #[test]
     fn precedence() {
-        let config = file("voice = \"bf_emma\"\nspeed = 1.5\nmodel = \"model_q8f16\"");
+        let config = file("voice = \"Hugh\"\nspeed = 1.5\nquant = \"q4k\"");
         let cli = Overrides {
             speed: Some(0.8),
-            voice: Some("am_adam".into()),
+            voice: Some("Annika".into()),
             ..Overrides::default()
         };
         let s = Settings::resolve(cli, config).unwrap();
         assert_eq!(
             (s.voice.as_str(), s.lang.as_str(), s.speed),
-            ("am_adam", "en", 0.8)
+            ("Annika", "de", 0.8)
         );
-        assert_eq!(s.model, ModelSource::Variant("model_q8f16".into()));
+        assert_eq!(s.quant, Quant::Q4k);
     }
 
-    /// A CLI `--model` beats a config `model_path`, and vice versa.
+    /// A CLI `--model-dir` beats the config's.
     #[test]
-    fn model_source_precedence() {
+    fn model_dir_precedence() {
+        let s = Settings::resolve(Overrides::default(), file("model_dir = \"/x\"")).unwrap();
+        assert_eq!(s.model, ModelSource::Dir(PathBuf::from("/x")));
         let cli = Overrides {
-            model: Some("model".into()),
+            model_dir: Some("/y".into()),
             ..Overrides::default()
         };
-        let s = Settings::resolve(cli, file("model_path = \"/x.onnx\"")).unwrap();
-        assert_eq!(s.model, ModelSource::Variant("model".into()));
-        let cli = Overrides {
-            model_path: Some("/y.onnx".into()),
-            ..Overrides::default()
-        };
-        let s = Settings::resolve(cli, file("model = \"model_fp16\"")).unwrap();
-        assert_eq!(s.model, ModelSource::Path(PathBuf::from("/y.onnx")));
+        let s = Settings::resolve(cli, file("model_dir = \"/x\"")).unwrap();
+        assert_eq!(s.model, ModelSource::Dir(PathBuf::from("/y")));
     }
 
     /// Bad values fail at startup with a clear message.
     #[test]
     fn validation() {
         let bad_voice = Overrides {
-            voice: Some("../etc".into()),
+            voice: Some("bf_emma".into()),
             ..Overrides::default()
         };
         assert!(Settings::resolve(bad_voice, FileConfig::default()).is_err());
-        assert!(Settings::resolve(Overrides::default(), file("speed = 9.0")).is_err());
+        assert!(Settings::resolve(Overrides::default(), file("speed = 3.0")).is_err());
+        assert!(Settings::resolve(Overrides::default(), file("quant = \"q5\"")).is_err());
         assert!(toml::from_str::<FileConfig>("sped = 1.2").is_err());
+        // the pre-Phonon key is gone
+        assert!(toml::from_str::<FileConfig>("model = \"model_quantized\"").is_err());
     }
 
     /// The documented config example parses.

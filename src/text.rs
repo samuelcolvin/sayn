@@ -1,7 +1,7 @@
 //! Turning input text into speakable chunks: Markdown stripping, rewrite rules
 //! (user, then built-in), `text-processing-rs` normalisation ("$56m" -> "fifty
 //! six million dollars"), sentence splitting, and packing sentences into
-//! chunks that fit Kokoro's context.
+//! chunks of about the size Phonon generates in one go.
 use anyhow::{Context, Result};
 use fancy_regex::{Captures, Regex};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -18,9 +18,6 @@ static BUILTIN_RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         .expect("embedded rules.toml is valid")
         .rules
 });
-
-/// Phoneme token id of a space, inserted between sentences packed into one chunk.
-const SPACE_TOKEN: i64 = 16;
 
 /// A speakable paragraph and the byte range of the source it came from, so
 /// the preview can show (and highlight) the raw text being read.
@@ -193,7 +190,7 @@ impl Rules {
 
 /// Normalises numbers, money, units, dates etc. to words with
 /// `text-processing-rs` (NeMo's grammars). Only for the languages it
-/// supports; others pass through and Kokoro reads digits itself.
+/// supports; others pass through to ptts's own normalisation.
 pub fn normalize(text: &str, lang: &str) -> String {
     let tn_lang = match lang.split('-').next().unwrap_or(lang) {
         tn @ ("en" | "fr" | "es" | "de" | "zh" | "hi" | "ja") => tn,
@@ -205,8 +202,9 @@ pub fn normalize(text: &str, lang: &str) -> String {
 }
 
 /// Numbers left after normalisation (glued to letters or punctuation, e.g.
-/// "H100", "Qwen3.5", "2,000-token") make the phonemizer error, so each is
-/// normalised on its own and spliced back in, spaced from adjacent letters.
+/// "H100", "Qwen3.5", "2,000-token") would be read digit by digit or not at
+/// all, so each is normalised on its own and spliced back in, spaced from
+/// adjacent letters.
 fn spell_digits(text: &str, tn_lang: &str) -> String {
     static NUMBER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*").expect("valid regex"));
@@ -233,7 +231,7 @@ fn spell_digits(text: &str, tn_lang: &str) -> String {
 
 /// Splits a paragraph into sentences after `.`, `!`, `?` or `;` (plus any
 /// closing quotes/brackets) followed by whitespace. Punctuation stays with
-/// its sentence so Kokoro intones it.
+/// its sentence so the model intones it.
 pub fn sentences(paragraph: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -261,47 +259,47 @@ pub fn sentences(paragraph: &str) -> Vec<&str> {
     out
 }
 
-/// A unit of synthesis: at most `max` tokens of one or more whole sentences.
+/// A unit of synthesis: one or more whole sentences, or part of a long one.
 #[derive(Debug, PartialEq)]
 pub struct Chunk {
-    pub ids: Vec<i64>,
+    /// Approximate text token count, for packing.
+    pub tokens: usize,
     /// The text spoken, for `--verbose`-style debugging and tests.
     pub text: String,
     /// Ends a paragraph, so a pause should follow.
     pub pause_after: bool,
 }
 
-/// Packs sentences into chunks of at most `max` tokens. The first chunk is a
-/// single sentence so audio starts quickly; later ones are fuller, which
-/// gives Kokoro more context for natural prosody.
+/// Packs sentences into chunks of up to `target` tokens (a longer sentence is
+/// a chunk on its own). The first chunk is a single sentence so audio starts
+/// quickly. Short chunks keep the progress display close to the speech.
 pub struct Packer {
-    max: usize,
-    ids: Vec<i64>,
+    target: usize,
+    tokens: usize,
     text: String,
     emitted_any: bool,
 }
 
 impl Packer {
-    pub fn new(max: usize) -> Self {
+    pub fn new(target: usize) -> Self {
         Self {
-            max,
-            ids: Vec::new(),
+            target,
+            tokens: 0,
             text: String::new(),
             emitted_any: false,
         }
     }
 
-    /// Adds a sentence (already split to fit `max`), returning any chunks completed.
-    pub fn push(&mut self, ids: Vec<i64>, text: &str) -> Vec<Chunk> {
+    /// Adds a sentence of `tokens` tokens, returning any chunks completed.
+    pub fn push(&mut self, tokens: usize, text: &str) -> Vec<Chunk> {
         let mut done = Vec::new();
-        if !self.ids.is_empty() && self.ids.len() + 1 + ids.len() > self.max {
+        if !self.text.is_empty() && self.tokens + tokens > self.target {
             done.extend(self.take(false));
         }
-        if !self.ids.is_empty() {
-            self.ids.push(SPACE_TOKEN);
+        if !self.text.is_empty() {
             self.text.push(' ');
         }
-        self.ids.extend(ids);
+        self.tokens += tokens;
         self.text.push_str(text);
         if !self.emitted_any {
             done.extend(self.take(false));
@@ -317,28 +315,29 @@ impl Packer {
     }
 
     fn take(&mut self, pause_after: bool) -> Option<Chunk> {
-        if self.ids.is_empty() {
+        if self.text.is_empty() {
             return None;
         }
         self.emitted_any = true;
         Some(Chunk {
-            ids: mem::take(&mut self.ids),
+            tokens: mem::take(&mut self.tokens),
             text: mem::take(&mut self.text),
             pause_after,
         })
     }
 }
 
-/// Splits `text` into pieces of at most `max` tokens: at commas first, then
-/// between words; a single word over the limit is truncated.
+/// Splits `text` into pieces of at most `max` tokens (with their counts): at
+/// commas first, then between words; a single word over the limit is left
+/// whole for ptts to cut.
 fn split_long(
     text: &str,
-    tokenize: &impl Fn(&str) -> Result<Vec<i64>>,
+    count: &impl Fn(&str) -> Result<usize>,
     max: usize,
-) -> Result<Vec<(Vec<i64>, String)>> {
-    let ids = tokenize(text)?;
-    if ids.len() <= max {
-        return Ok(vec![(ids, text.to_owned())]);
+) -> Result<Vec<(usize, String)>> {
+    let tokens = count(text)?;
+    if tokens <= max {
+        return Ok(vec![(tokens, text.to_owned())]);
     }
     let parts: Vec<&str> = if text.contains(", ") {
         text.split_inclusive(", ").collect()
@@ -346,36 +345,38 @@ fn split_long(
         text.split_inclusive(' ').collect()
     };
     if parts.len() < 2 {
-        return Ok(vec![(ids[..max].to_vec(), text.to_owned())]);
+        return Ok(vec![(tokens, text.to_owned())]);
     }
     let mut out = Vec::new();
     let mut buf = String::new();
     for part in parts {
         let candidate = format!("{buf}{part}");
-        if !buf.is_empty() && tokenize(candidate.trim())?.len() > max {
-            out.extend(split_long(buf.trim(), tokenize, max)?);
+        if !buf.is_empty() && count(candidate.trim())? > max {
+            out.extend(split_long(buf.trim(), count, max)?);
             part.clone_into(&mut buf);
         } else {
             buf = candidate;
         }
     }
     if !buf.trim().is_empty() {
-        out.extend(split_long(buf.trim(), tokenize, max)?);
+        out.extend(split_long(buf.trim(), count, max)?);
     }
     Ok(out)
 }
 
 /// Drives chunking over prepared paragraphs, calling `emit` with each chunk
 /// and the index of its paragraph (chunks never span paragraphs), in order.
-/// `tokenize` maps text to phoneme ids (injected so tests don't need the
-/// phonemizer). Sentences with nothing speakable are skipped.
+/// `count` gives a text's token count (injected so tests don't need the
+/// model); chunks aim for `target` tokens and sentences over `max` are split.
+/// Sentences with nothing speakable are skipped.
 pub fn for_each_chunk(
     paragraphs: &[String],
-    tokenize: impl Fn(&str) -> Result<Vec<i64>>,
+    count: impl Fn(&str) -> Result<usize>,
+    target: usize,
     max: usize,
     mut emit: impl FnMut(usize, Chunk) -> Result<()>,
 ) -> Result<()> {
-    let mut packer = Packer::new(max);
+    let mut packer = Packer::new(target);
     for (index, paragraph) in paragraphs.iter().enumerate() {
         let mut emit = |chunk| emit(index, chunk);
         // the most recent chunk of this paragraph, held back so the paragraph's
@@ -385,8 +386,8 @@ pub fn for_each_chunk(
             if !sentence.chars().any(char::is_alphanumeric) {
                 continue;
             }
-            for (ids, text) in split_long(sentence, &tokenize, max)? {
-                for chunk in packer.push(ids, &text) {
+            for (tokens, text) in split_long(sentence, &count, max)? {
+                for chunk in packer.push(tokens, &text) {
                     if let Some(prev) = held.replace(chunk) {
                         emit(prev)?;
                     }
@@ -420,16 +421,16 @@ mod tests {
     use anyhow::Result;
     use std::collections::BTreeMap;
 
-    /// Fake tokenizer: one token per word, so tests can reason about sizes.
-    #[expect(clippy::unnecessary_wraps, reason = "matches the tokenizer signature")]
-    fn words(text: &str) -> Result<Vec<i64>> {
-        Ok(vec![1; text.split_whitespace().count()])
+    /// Fake token count: one token per word, so tests can reason about sizes.
+    #[expect(clippy::unnecessary_wraps, reason = "matches the counter signature")]
+    fn words(text: &str) -> Result<usize> {
+        Ok(text.split_whitespace().count())
     }
 
-    fn chunks(paragraphs: &[&str], max: usize) -> Vec<Chunk> {
+    fn chunks(paragraphs: &[&str], target: usize, max: usize) -> Vec<Chunk> {
         let paragraphs: Vec<String> = paragraphs.iter().map(|p| (*p).to_owned()).collect();
         let mut out = Vec::new();
-        for_each_chunk(&paragraphs, words, max, |_, c| {
+        for_each_chunk(&paragraphs, words, target, max, |_, c| {
             out.push(c);
             Ok(())
         })
@@ -582,11 +583,11 @@ mod tests {
         );
     }
 
-    /// First chunk is one sentence; later sentences pack up to the limit;
+    /// First chunk is one sentence; later sentences pack up to the target;
     /// paragraph ends pause.
     #[test]
     fn packing() {
-        let out = chunks(&["a b. c d. e f. g h i j.", "k l."], 7);
+        let out = chunks(&["a b. c d. e f. g h i j k l m.", "n o."], 4, 9);
         let summary: Vec<(&str, bool)> = out
             .iter()
             .map(|c| (c.text.as_str(), c.pause_after))
@@ -596,11 +597,12 @@ mod tests {
             [
                 ("a b.", false),
                 ("c d. e f.", false),
-                ("g h i j.", true),
-                ("k l.", true)
+                // over the target, but under the max, so not split
+                ("g h i j k l m.", true),
+                ("n o.", true)
             ]
         );
-        assert!(out.iter().all(|c| c.ids.len() <= 7));
+        assert_eq!(out[2].tokens, 7);
     }
 
     /// Over-long sentences split at commas, then words; punctuation-only skipped.
@@ -608,6 +610,7 @@ mod tests {
     fn long_sentences() {
         let out = chunks(
             &["a b c, d e f, g h.", "— …", "one two three four five six"],
+            1,
             3,
         );
         let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
@@ -615,6 +618,6 @@ mod tests {
             texts,
             ["a b c,", "d e f,", "g h.", "one two three", "four five six"]
         );
-        assert!(out.iter().all(|c| c.ids.len() <= 3));
+        assert!(out.iter().all(|c| c.tokens <= 3));
     }
 }
